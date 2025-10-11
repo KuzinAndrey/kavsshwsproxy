@@ -112,11 +112,19 @@ struct proxy_session {
 	LIBSSH2_SESSION *session;
 	LIBSSH2_LISTENER *listener;
 	LIBSSH2_CHANNEL *channel;
-	int ssh_state; // 0 - unknown, 1 - work, 2 - closed
+	enum {
+		SSH_STATE_UNKNOWN,
+		SSH_STATE_WORK,
+		SSH_STATE_CLOSED,
+	} ssh_state;
 
 	struct evws_connection *evws;
 	char name[INET6_ADDRSTRLEN];
-	int websocket_state; // 0 - unknown, 1 - work, 2- closed
+	enum {
+		WS_STATE_UNKNOWN,
+		WS_STATE_WORK,
+		WS_STATE_CLOSED,
+	} websocket_state;
 
 	unsigned long uuid[5];
 	int record;
@@ -136,7 +144,7 @@ websocket_msg_cb(struct evws_connection *evws, int type, const unsigned char *da
 	struct proxy_session *self = arg;
 	struct timeval curtime = {0};
 
-	if (self->ssh_state == 2) {
+	if (self->ssh_state == SSH_STATE_CLOSED) {
 		DEBUG("SSH is closed, close websocket %s too", self->name);
 		evws_close(self->evws, WS_CR_NORMAL);
 		return;
@@ -145,7 +153,7 @@ websocket_msg_cb(struct evws_connection *evws, int type, const unsigned char *da
 	ssize_t n;
 	size_t pos = 0;
 	do {
-		if (self->ssh_state == 1) {
+		if (self->ssh_state == SSH_STATE_WORK) {
 			pthread_mutex_lock(&self->mutex);
 			if (!self->channel) {
 				pthread_mutex_unlock(&self->mutex);
@@ -178,7 +186,7 @@ websocket_close_cb(struct evws_connection *evws, void *arg)
 {
 	struct proxy_session *self = arg;
 	DEBUG("WebSocket '%s' disconnected", self->name);
-	self->websocket_state = 2;
+	self->websocket_state = WS_STATE_CLOSED;
 } // websocket_close_cb()
 
 static const char *
@@ -244,7 +252,7 @@ static int ssh_waitsocket(libssh2_socket_t socket_fd, LIBSSH2_SESSION *session)
 } // ssh_waitsocket()
 
 
-void clean_proxy_session(struct proxy_session *sess) {
+void clean_ssh_session(struct proxy_session *sess) {
 	if (!sess) return;
 
 	if (sess->session) {
@@ -266,7 +274,7 @@ void clean_proxy_session(struct proxy_session *sess) {
 	if (sess->keypass) { free(sess->keypass); sess->keypass = NULL; }
 	if (sess->server_ip) { free(sess->server_ip); sess->server_ip = NULL; }
 
-	sess->ssh_state = 2; // closed
+	sess->ssh_state = SSH_STATE_CLOSED;
 } // clean_proxy_session()
 
 
@@ -385,7 +393,7 @@ int up_ssh_session(struct proxy_session *sess) {
 return_error:
 	rc = libssh2_session_last_error(sess->session, &err, NULL, 0);
 	DEBUG("libssh2 error: %d - %s", rc, err);
-	clean_proxy_session(sess);
+	clean_ssh_session(sess);
 	return 1;
 } // up_ssh_session()
 
@@ -435,10 +443,11 @@ void *ssh_session_read_thread(void *data) {
 		pthread_mutex_unlock(&self->mutex);
 	}
 
-	while (0 == self->websocket_state) {};
+	// wait for WebSocket create in callback
+	while (WS_STATE_UNKNOWN == self->websocket_state) {};
 
 	while (!libssh2_channel_eof(self->channel)
-		&& 1 == self->websocket_state
+		&& WS_STATE_WORK == self->websocket_state
 		&& 0 == terminate
 	) {
 		ssize_t len = libssh2_channel_read(self->channel, buf, sizeof(buf));
@@ -450,7 +459,7 @@ void *ssh_session_read_thread(void *data) {
 			DEBUG( "Unable to read response from %s:%d - %ld", self->server_ip, self->port, (long)len);
 			break;
 		} else {
-			if (self->websocket_state == 1 && self->evws) {
+			if (WS_STATE_WORK == self->websocket_state && self->evws) {
 				evws_send_binary(self->evws, buf, len);
 				self->ssh_to_ws += len;
 				if (self->record) {
@@ -467,12 +476,11 @@ void *ssh_session_read_thread(void *data) {
 			} else break;
 		}
 	} // while
-	self->ssh_state = 0; // unknown
 
 	pthread_mutex_lock(&self->mutex);
 
 	clean_ssh_channel(self);
-	clean_proxy_session(self);
+	clean_ssh_session(self);
 	if (self->record_fd) {
 		gzclose(self->record_fd);
 		self->record_fd = NULL;
@@ -495,7 +503,7 @@ void *ssh_session_read_thread(void *data) {
 	pthread_mutex_unlock(&self->mutex);
 
 	sleep(1);
-	if (self->websocket_state == 1) {
+	if (WS_STATE_WORK == self->websocket_state) {
 		DEBUG("WebSocket '%s' is work, close it too", self->name);
 		evws_close(self->evws, WS_CR_NORMAL);
 	}
@@ -598,7 +606,7 @@ int up_ssh_channel(struct proxy_session *sess) {
 	libssh2_channel_set_blocking(sess->channel, 0);
 
 	DEBUG("Up ssh channel successful %s@%s:%d", sess->user, sess->server_ip, sess->port);
-	sess->ssh_state = 1; // work
+	sess->ssh_state = SSH_STATE_WORK;
 
 	return 0;
 } // up_ssh_channel()
@@ -781,10 +789,9 @@ static void web_proxy_cb(struct evhttp_request *req, void *arg)
 	while (l-1 > 0 && isspace(buf[l-1])) { buf[l-1] = 0; l--; } // trim right
 	if (strncmp(ps->name, buf, l) == 0 && ps->name[l] == ':') {
 		DEBUG("New client joined from [%s]", ps->name);
-		ps->websocket_state = 1; // work
+		ps->websocket_state = WS_STATE_WORK;
 	} else {
 		DEBUG("Unknown client [%s] try connect, need [%s], drop connection", ps->name, buf);
-		ps->websocket_state = 2; // close websocket
 		evws_close(ps->evws, WS_CR_NORMAL);
 	}
 
@@ -792,7 +799,8 @@ static void web_proxy_cb(struct evhttp_request *req, void *arg)
 err:
 	evhttp_send_error(req, http_err_code, NULL);
 	if (ps) {
-		clean_proxy_session(ps);
+		clean_ssh_channel(ps);
+		clean_ssh_session(ps);
 		free(ps);
 	}
 
@@ -808,7 +816,10 @@ exit:
 		struct proxy_session *s = proxy_session_list;
 		while (s) {
 			struct proxy_session *o = NULL;
-			if (s->websocket_state == 2 && s->ssh_state == 2) {
+			if (
+				WS_STATE_CLOSED == s->websocket_state
+				&& SSH_STATE_CLOSED == s->ssh_state
+			) {
 				o = s;
 				if (!s->prev)
 					proxy_session_list = s->next;
@@ -886,16 +897,16 @@ web_status_cb(struct evhttp_request *req, void *arg)
 		evbuffer_add_printf(evb, "%s<br>%s@%s from %s",buf, w->user, w->server_ip, w->name);
 		evbuffer_add_printf(evb, " SSH_");
 		switch (w->ssh_state) {
-			case 0: evbuffer_add_printf(evb, "UNKNOWN"); break;
-			case 1: evbuffer_add_printf(evb, "OK"); break;
-			case 2: evbuffer_add_printf(evb, "CLOSED"); break;
+			case SSH_STATE_UNKNOWN: evbuffer_add_printf(evb, "UNKNOWN"); break;
+			case SSH_STATE_WORK: evbuffer_add_printf(evb, "OK"); break;
+			case SSH_STATE_CLOSED: evbuffer_add_printf(evb, "CLOSED"); break;
 		}
 
 		evbuffer_add_printf(evb, " WS_");
 		switch (w->websocket_state) {
-			case 0: evbuffer_add_printf(evb, "UNKNOWN"); break;
-			case 1: evbuffer_add_printf(evb, "OK"); break;
-			case 2: evbuffer_add_printf(evb, "CLOSED"); break;
+			case WS_STATE_UNKNOWN: evbuffer_add_printf(evb, "UNKNOWN"); break;
+			case WS_STATE_WORK: evbuffer_add_printf(evb, "OK"); break;
+			case WS_STATE_CLOSED: evbuffer_add_printf(evb, "CLOSED"); break;
 		}
 
 		evbuffer_add_printf(evb, " ssh %ld bytes", w->ssh_to_ws);
