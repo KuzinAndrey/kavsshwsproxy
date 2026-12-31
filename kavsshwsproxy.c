@@ -130,11 +130,21 @@ struct proxy_session {
 	int record;
 	char *record_name;
 	gzFile record_fd;
+
+	struct event *ssh_read_ev;
+	struct event *ssh_write_ev;
+	struct event *retry_ev;
+	struct evbuffer *ssh_out;
+	int in_list;
 };
 
 static pthread_mutex_t proxy_session_list_mutex = PTHREAD_MUTEX_INITIALIZER;
 static struct proxy_session *proxy_session_list = NULL;
 int terminate = 0;
+
+static void ssh_flush_write(struct proxy_session *self);
+static void proxy_session_shutdown_ssh(struct proxy_session *sess);
+static void proxy_session_free(struct proxy_session *sess);
 
 // Call back for incoming websocket data write to ssh channel
 static void
@@ -142,43 +152,22 @@ websocket_msg_cb(struct evws_connection *evws, int type, const unsigned char *da
 	size_t len, void *arg)
 {
 	struct proxy_session *self = arg;
-	struct timeval curtime = {0};
 
-	if (self->ssh_state == SSH_STATE_CLOSED) {
+	if (self->ssh_state != SSH_STATE_WORK) {
 		DEBUG("SSH is closed, close websocket %s too", self->name);
-		evws_close(self->evws, WS_CR_NORMAL);
+		evws_close(evws, WS_CR_NORMAL);
 		return;
 	}
 
-	ssize_t n;
-	size_t pos = 0;
-	do {
-		if (self->ssh_state == SSH_STATE_WORK) {
-			pthread_mutex_lock(&self->mutex);
-			if (!self->channel) {
-				pthread_mutex_unlock(&self->mutex);
-				break;
-			}
-			n = libssh2_channel_write(self->channel,(const char *) data + pos, len - pos);
-			pthread_mutex_unlock(&self->mutex);
-			if (n == LIBSSH2_ERROR_EAGAIN) continue;
-			else if (n < 0) break;
-			pos += n;
-			self->ws_to_ssh += n;
-		} else break;
+	if (!self->ssh_out)
+		self->ssh_out = evbuffer_new();
+	if (!self->ssh_out)
+		return;
 
-		if (self->record && n > 0) {
-			gettimeofday(&curtime, NULL);
-			pthread_mutex_lock(&self->mutex);
-			if (self->record_fd) {
-				gzwrite(self->record_fd, &curtime, sizeof(struct timeval));
-				gzwrite(self->record_fd,">>",3);
-				gzwrite(self->record_fd, &n, sizeof(n));
-				gzwrite(self->record_fd, data + pos, n);
-			}
-			pthread_mutex_unlock(&self->mutex);
-		}
-	} while (len - pos > 0);
+	if (evbuffer_add(self->ssh_out, data, len) != 0)
+		return;
+
+	ssh_flush_write(self);
 } // websocket_msg_cb()
 
 static void
@@ -187,6 +176,10 @@ websocket_close_cb(struct evws_connection *evws, void *arg)
 	struct proxy_session *self = arg;
 	DEBUG("WebSocket '%s' disconnected", self->name);
 	self->websocket_state = WS_STATE_CLOSED;
+	// All libevent/evlib state is owned by the event loop thread now,
+	// so we can tear down SSH and release the session right here.
+	proxy_session_shutdown_ssh(self);
+	proxy_session_free(self);
 } // websocket_close_cb()
 
 static const char *
@@ -268,12 +261,6 @@ void clean_ssh_session(struct proxy_session *sess) {
 		sess->sock = LIBSSH2_INVALID_SOCKET;
 	}
 
-	if (sess->user) { free(sess->user); sess->user = NULL; }
-	if (sess->pubkey) { free(sess->pubkey); sess->pubkey = NULL; }
-	if (sess->prikey) { free(sess->prikey); sess->prikey = NULL; }
-	if (sess->keypass) { free(sess->keypass); sess->keypass = NULL; }
-	if (sess->server_ip) { free(sess->server_ip); sess->server_ip = NULL; }
-
 	sess->ssh_state = SSH_STATE_CLOSED;
 } // clean_proxy_session()
 
@@ -321,7 +308,9 @@ int up_ssh_session(struct proxy_session *sess) {
 	libssh2_keepalive_config(sess->session, 1, 30);
 
 	while ((rc = libssh2_session_handshake(sess->session, sess->sock)) ==
-		LIBSSH2_ERROR_EAGAIN);
+		LIBSSH2_ERROR_EAGAIN) {
+		ssh_waitsocket(sess->sock, sess->session);
+	}
 	if (rc) {
 		DEBUG("Can't make ssh handshake - %d", rc);
 		goto return_error;
@@ -361,7 +350,9 @@ int up_ssh_session(struct proxy_session *sess) {
 
 		while ((rc = libssh2_userauth_publickey_fromfile(sess->session,
 			sess->user, sess->pubkey, sess->prikey, sess->keypass))
-			== LIBSSH2_ERROR_EAGAIN) {};
+			== LIBSSH2_ERROR_EAGAIN) {
+			ssh_waitsocket(sess->sock, sess->session);
+		};
 
 		if (-1 == remove(sess->pubkey)) {
 			DEBUG("Can't remove file %s - %s", sess->pubkey, strerror(errno));
@@ -391,8 +382,10 @@ int up_ssh_session(struct proxy_session *sess) {
 	return 0;
 
 return_error:
-	rc = libssh2_session_last_error(sess->session, &err, NULL, 0);
-	DEBUG("libssh2 error: %d - %s", rc, err);
+	if (sess->session) {
+		rc = libssh2_session_last_error(sess->session, &err, NULL, 0);
+		DEBUG("libssh2 error: %d - %s", rc, err ? err : "(null)");
+	}
 	clean_ssh_session(sess);
 	return 1;
 } // up_ssh_session()
@@ -409,108 +402,6 @@ void clean_ssh_channel(struct proxy_session *sess) {
 	libssh2_channel_free(sess->channel);
 	sess->channel = NULL;
 } // clean_ssh_channel()
-
-
-void *ssh_session_read_thread(void *data) {
-	struct proxy_session *self = data;
-	char buf[1024 * 32];
-	size_t s;
-	struct timeval curtime = {0};
-
-	if (self->record) {
-		pthread_mutex_lock(&self->mutex);
-		sprintf(buf, DIR_UUID_FORMAT, opt_tmp_dir,
-			self->uuid[0], self->uuid[1], self->uuid[2],
-			self->uuid[3], self->uuid[4],"sshtmp");
-		self->record_fd = gzopen(buf,"w");
-		if (self->record_fd) {
-			self->record_name = strdup(buf);
-			gettimeofday(&self->start_time, NULL);
-			gzwrite(self->record_fd, REC_HEADER_SIGN, strlen(REC_HEADER_SIGN) + 1);
-			gzwrite(self->record_fd, PROJECT_NAME, sizeof(PROJECT_NAME));
-			gzwrite(self->record_fd, PROJECT_VERSION, sizeof(PROJECT_VERSION));
-			gzwrite(self->record_fd, self->server_ip, strlen(self->server_ip) + 1);
-			gzwrite(self->record_fd, &self->port, sizeof(self->port));
-			gzwrite(self->record_fd, self->name, strlen(self->name) + 1);
-			gzwrite(self->record_fd, self->user, strlen(self->user) + 1);
-			gzwrite(self->record_fd, self->uuid, sizeof(self->uuid));
-			gzwrite(self->record_fd, &self->pty_cols, sizeof(self->pty_cols));
-			gzwrite(self->record_fd, &self->pty_rows, sizeof(self->pty_rows));
-			s = sizeof(struct timeval);
-			gzwrite(self->record_fd, &s, sizeof(s));
-			gzwrite(self->record_fd, &self->start_time, sizeof(struct timeval));
-		}
-		pthread_mutex_unlock(&self->mutex);
-	}
-
-	// wait for WebSocket create in callback
-	while (WS_STATE_UNKNOWN == self->websocket_state) {};
-
-	while (!libssh2_channel_eof(self->channel)
-		&& WS_STATE_WORK == self->websocket_state
-		&& 0 == terminate
-	) {
-		ssize_t len = libssh2_channel_read(self->channel, buf, sizeof(buf));
-		if(len < 0) {
-			if (LIBSSH2_ERROR_EAGAIN == len) {
-				ssh_waitsocket(self->sock, self->session);
-				continue;
-			}
-			DEBUG( "Unable to read response from %s:%d - %ld", self->server_ip, self->port, (long)len);
-			break;
-		} else {
-			if (WS_STATE_WORK == self->websocket_state && self->evws) {
-				evws_send_binary(self->evws, buf, len);
-				self->ssh_to_ws += len;
-				if (self->record) {
-					pthread_mutex_lock(&self->mutex);
-					if (self->record_fd) {
-						gettimeofday(&curtime, NULL);
-						gzwrite(self->record_fd, &curtime, sizeof(struct timeval));
-						gzwrite(self->record_fd,"<<",3);
-						gzwrite(self->record_fd, &len, sizeof(len));
-						gzwrite(self->record_fd, buf, len);
-					}
-					pthread_mutex_unlock(&self->mutex);
-				}
-			} else break;
-		}
-	} // while
-
-	pthread_mutex_lock(&self->mutex);
-
-	clean_ssh_channel(self);
-	clean_ssh_session(self);
-	if (self->record_fd) {
-		gzclose(self->record_fd);
-		self->record_fd = NULL;
-		if (self->record_name) {
-			sprintf(buf, DIR_UUID_FORMAT, opt_records_dir,
-				self->uuid[0], self->uuid[1], self->uuid[2],
-				self->uuid[3], self->uuid[4],"sshproxyrec.gz");
-			if (-1 == rename(self->record_name, buf)) {
-				DEBUG("Can't rename %s to %s", self->record_name, buf);
-			} else {
-				DEBUG("Rename %s to %s", self->record_name, buf);
-			}
-		}
-	}
-	if (self->record_name) {
-		free(self->record_name);
-		self->record_name = NULL;
-	}
-
-	pthread_mutex_unlock(&self->mutex);
-
-	sleep(1);
-	if (WS_STATE_WORK == self->websocket_state) {
-		DEBUG("WebSocket '%s' is work, close it too", self->name);
-		evws_close(self->evws, WS_CR_NORMAL);
-	}
-
-	memset(&self->th, 0, sizeof(self->th));
-	pthread_exit(NULL);
-} // ssh_session_read_thread()
 
 
 int up_ssh_channel(struct proxy_session *sess) {
@@ -612,16 +503,337 @@ int up_ssh_channel(struct proxy_session *sess) {
 } // up_ssh_channel()
 
 
+/* Backpressure limit for WebSocket output and max bytes read per event tick */
+#define WS_OUTPUT_HIGH_WATER (1024 * 1024)
+#define SSH_READ_PER_TICK (128 * 1024)
+#define BACKPRESSURE_RETRY_USEC 10000
+
+static int
+make_uuid_path(char *dst, size_t dstlen, const char *dir,
+	const unsigned long *uuid, const char *suffix)
+{
+	int n = snprintf(dst, dstlen, DIR_UUID_FORMAT, dir,
+		uuid[0], uuid[1], uuid[2], uuid[3], uuid[4], suffix);
+	if (n < 0 || (size_t)n >= dstlen) {
+		DEBUG("Path too long (dir %s, suffix %s)", dir, suffix);
+		return -1;
+	}
+	return 0;
+}
+
+static void
+record_write(struct proxy_session *sess, const char *tag, const void *data, size_t len)
+{
+	if (!sess->record || !sess->record_fd || !data || len == 0)
+		return;
+
+	struct timeval curtime;
+	gettimeofday(&curtime, NULL);
+	gzwrite(sess->record_fd, &curtime, sizeof(curtime));
+	gzwrite(sess->record_fd, tag, 3);
+	gzwrite(sess->record_fd, &len, sizeof(len));
+	gzwrite(sess->record_fd, data, len);
+}
+
+static void
+record_open(struct proxy_session *sess)
+{
+	char buf[1024];
+	size_t s;
+	int n;
+
+	if (!sess->record || sess->record_fd)
+		return;
+
+	n = snprintf(buf, sizeof(buf), DIR_UUID_FORMAT, opt_tmp_dir,
+		sess->uuid[0], sess->uuid[1], sess->uuid[2],
+		sess->uuid[3], sess->uuid[4], "sshtmp");
+	if (n < 0 || (size_t)n >= sizeof(buf)) {
+		DEBUG("Record path too long for tmp dir %s", opt_tmp_dir);
+		return;
+	}
+
+	sess->record_fd = gzopen(buf, "w");
+	if (!sess->record_fd) {
+		DEBUG("Can't open record file %s", buf);
+		return;
+	}
+	sess->record_name = strdup(buf);
+	gettimeofday(&sess->start_time, NULL);
+	gzwrite(sess->record_fd, REC_HEADER_SIGN, strlen(REC_HEADER_SIGN) + 1);
+	gzwrite(sess->record_fd, PROJECT_NAME, sizeof(PROJECT_NAME));
+	gzwrite(sess->record_fd, PROJECT_VERSION, sizeof(PROJECT_VERSION));
+	gzwrite(sess->record_fd, sess->server_ip, strlen(sess->server_ip) + 1);
+	gzwrite(sess->record_fd, &sess->port, sizeof(sess->port));
+	gzwrite(sess->record_fd, sess->name, strlen(sess->name) + 1);
+	gzwrite(sess->record_fd, sess->user, strlen(sess->user) + 1);
+	gzwrite(sess->record_fd, sess->uuid, sizeof(sess->uuid));
+	gzwrite(sess->record_fd, &sess->pty_cols, sizeof(sess->pty_cols));
+	gzwrite(sess->record_fd, &sess->pty_rows, sizeof(sess->pty_rows));
+	s = sizeof(struct timeval);
+	gzwrite(sess->record_fd, &s, sizeof(s));
+	gzwrite(sess->record_fd, &sess->start_time, sizeof(struct timeval));
+}
+
+static void
+record_close(struct proxy_session *sess)
+{
+	char dst[1024];
+	int n;
+
+	if (sess->record_fd) {
+		gzclose(sess->record_fd);
+		sess->record_fd = NULL;
+		if (sess->record_name) {
+			n = snprintf(dst, sizeof(dst), DIR_UUID_FORMAT, opt_records_dir,
+				sess->uuid[0], sess->uuid[1], sess->uuid[2],
+				sess->uuid[3], sess->uuid[4], "sshproxyrec.gz");
+			if (n < 0 || (size_t)n >= sizeof(dst)) {
+				DEBUG("Record destination path too long for dir %s", opt_records_dir);
+			} else if (-1 == rename(sess->record_name, dst)) {
+				DEBUG("Can't rename %s to %s", sess->record_name, dst);
+			} else {
+				DEBUG("Rename %s to %s", sess->record_name, dst);
+			}
+		}
+	}
+	if (sess->record_name) {
+		free(sess->record_name);
+		sess->record_name = NULL;
+	}
+}
+
+static void
+proxy_session_remove_from_list(struct proxy_session *sess)
+{
+	if (!sess || !sess->in_list)
+		return;
+
+	pthread_mutex_lock(&proxy_session_list_mutex);
+	if (sess->prev)
+		sess->prev->next = sess->next;
+	else if (proxy_session_list == sess)
+		proxy_session_list = sess->next;
+	if (sess->next)
+		sess->next->prev = sess->prev;
+	sess->next = NULL;
+	sess->prev = NULL;
+	sess->in_list = 0;
+	pthread_mutex_unlock(&proxy_session_list_mutex);
+}
+
+static void
+proxy_session_shutdown_ssh(struct proxy_session *sess)
+{
+	if (!sess)
+		return;
+
+	if (sess->ssh_read_ev) {
+		event_del(sess->ssh_read_ev);
+		event_free(sess->ssh_read_ev);
+		sess->ssh_read_ev = NULL;
+	}
+	if (sess->ssh_write_ev) {
+		event_del(sess->ssh_write_ev);
+		event_free(sess->ssh_write_ev);
+		sess->ssh_write_ev = NULL;
+	}
+	if (sess->retry_ev) {
+		event_del(sess->retry_ev);
+		event_free(sess->retry_ev);
+		sess->retry_ev = NULL;
+	}
+	if (sess->ssh_out) {
+		evbuffer_free(sess->ssh_out);
+		sess->ssh_out = NULL;
+	}
+
+	clean_ssh_channel(sess);
+	clean_ssh_session(sess);
+	record_close(sess);
+	sess->ssh_state = SSH_STATE_CLOSED;
+}
+
+static void
+proxy_session_free(struct proxy_session *sess)
+{
+	if (!sess)
+		return;
+
+	proxy_session_shutdown_ssh(sess);
+	proxy_session_remove_from_list(sess);
+	if (sess->record_name) {
+		free(sess->record_name);
+		sess->record_name = NULL;
+	}
+	if (sess->user) { free(sess->user); sess->user = NULL; }
+	if (sess->pubkey) { free(sess->pubkey); sess->pubkey = NULL; }
+	if (sess->prikey) { free(sess->prikey); sess->prikey = NULL; }
+	if (sess->keypass) { free(sess->keypass); sess->keypass = NULL; }
+	if (sess->server_ip) { free(sess->server_ip); sess->server_ip = NULL; }
+	pthread_mutex_destroy(&sess->mutex);
+	free(sess);
+}
+
+static size_t
+ws_output_pending(struct proxy_session *self)
+{
+	struct bufferevent *bev;
+
+	if (!self->evws)
+		return 0;
+	bev = evws_connection_get_bufferevent(self->evws);
+	if (!bev)
+		return 0;
+	return evbuffer_get_length(bufferevent_get_output(bev));
+}
+
+static void
+proxy_session_fail_ssh(struct proxy_session *self)
+{
+	if (!self)
+		return;
+	DEBUG("SSH session closed for %s", self->name);
+	proxy_session_shutdown_ssh(self);
+	if (self->websocket_state == WS_STATE_WORK && self->evws) {
+		DEBUG("WebSocket '%s' is work, close it too", self->name);
+		evws_close(self->evws, WS_CR_NORMAL);
+	}
+}
+
+static void
+ssh_flush_write(struct proxy_session *self)
+{
+	if (!self || self->ssh_state != SSH_STATE_WORK ||
+	    !self->channel || !self->ssh_out)
+		return;
+
+	while (evbuffer_get_length(self->ssh_out) > 0) {
+		size_t len = evbuffer_get_length(self->ssh_out);
+		unsigned char *p = evbuffer_pullup(self->ssh_out, -1);
+		if (!p || len == 0)
+			break;
+
+		ssize_t n = libssh2_channel_write(self->channel, (const char *)p, len);
+		if (n == LIBSSH2_ERROR_EAGAIN) {
+			if (self->ssh_write_ev)
+				event_add(self->ssh_write_ev, NULL);
+			return;
+		}
+		if (n < 0) {
+			DEBUG("Unable to write to ssh %s:%d - %ld",
+				self->server_ip, self->port, (long)n);
+			proxy_session_fail_ssh(self);
+			return;
+		}
+		if (n == 0) {
+			if (self->ssh_write_ev)
+				event_add(self->ssh_write_ev, NULL);
+			return;
+		}
+
+		record_write(self, ">>", p, (size_t)n);
+		self->ws_to_ssh += n;
+		evbuffer_drain(self->ssh_out, (size_t)n);
+	}
+
+	if (self->ssh_write_ev)
+		event_del(self->ssh_write_ev);
+}
+
+static void
+ssh_write_cb(evutil_socket_t fd, short what, void *arg)
+{
+	struct proxy_session *self = arg;
+	if (self->ssh_state != SSH_STATE_WORK)
+		return;
+	ssh_flush_write(self);
+}
+
+static void
+retry_read_cb(evutil_socket_t fd, short what, void *arg)
+{
+	struct proxy_session *self = arg;
+	if (self->ssh_state != SSH_STATE_WORK)
+		return;
+	if (ws_output_pending(self) <= WS_OUTPUT_HIGH_WATER) {
+		if (self->ssh_read_ev)
+			event_add(self->ssh_read_ev, NULL);
+	} else if (self->retry_ev) {
+		struct timeval tv = { 0, BACKPRESSURE_RETRY_USEC };
+		evtimer_add(self->retry_ev, &tv);
+	}
+}
+
+static void
+ssh_read_cb(evutil_socket_t fd, short what, void *arg)
+{
+	struct proxy_session *self = arg;
+	char buf[1024 * 32];
+	size_t total = 0;
+
+	if (self->ssh_state != SSH_STATE_WORK || !self->channel)
+		return;
+	if (self->websocket_state != WS_STATE_WORK || !self->evws)
+		return;
+
+	if (ws_output_pending(self) > WS_OUTPUT_HIGH_WATER) {
+		if (self->ssh_read_ev)
+			event_del(self->ssh_read_ev);
+		if (self->retry_ev) {
+			struct timeval tv = { 0, BACKPRESSURE_RETRY_USEC };
+			evtimer_add(self->retry_ev, &tv);
+		}
+		return;
+	}
+
+	while (total < SSH_READ_PER_TICK) {
+		ssize_t len = libssh2_channel_read(self->channel, buf, sizeof(buf));
+		if (len == LIBSSH2_ERROR_EAGAIN)
+			break;
+		if (len < 0) {
+			DEBUG("Unable to read response from %s:%d - %ld",
+				self->server_ip, self->port, (long)len);
+			proxy_session_fail_ssh(self);
+			return;
+		}
+		if (len == 0) {
+			if (libssh2_channel_eof(self->channel)) {
+				proxy_session_fail_ssh(self);
+				return;
+			}
+			break;
+		}
+
+		if (self->websocket_state == WS_STATE_WORK && self->evws) {
+			evws_send_binary(self->evws, buf, (size_t)len);
+			self->ssh_to_ws += (size_t)len;
+			record_write(self, "<<", buf, (size_t)len);
+		} else {
+			break;
+		}
+		total += (size_t)len;
+
+		if (ws_output_pending(self) > WS_OUTPUT_HIGH_WATER)
+			break;
+		if (libssh2_channel_eof(self->channel)) {
+			proxy_session_fail_ssh(self);
+			return;
+		}
+	}
+}
+
 static void web_proxy_cb(struct evhttp_request *req, void *arg)
 {
 	FILE *f = NULL;
 	int http_err_code = HTTP_INTERNAL;
 	unsigned long uuid[5];
-	char info_path[5 * 4 * 2 + 5 + 15];
-	char prikey_path[5 * 4 * 2 + 5 + 15];
-	char pubkey_path[5 * 4 * 2 + 5 + 15];
+	char info_path[1024];
+	char prikey_path[1024];
+	char pubkey_path[1024];
 	char buf[256];
-	int rc;
+	struct evhttp_connection *evcon;
+	struct bufferevent *http_bev;
 
 //	// Don't log any full URI (it has password in plain text) !!!
 //	DEBUG("[%s]: %s", req->remote_host, req->uri);
@@ -662,24 +874,30 @@ static void web_proxy_cb(struct evhttp_request *req, void *arg)
 	}
 
 	// Check SSH session files
-	sprintf(info_path, DIR_UUID_FORMAT, opt_tmp_dir,
-		uuid[0], uuid[1], uuid[2], uuid[3], uuid[4], "sshws");
+	if (make_uuid_path(info_path, sizeof(info_path), opt_tmp_dir, uuid, "sshws") != 0) {
+		http_err_code = HTTP_NOTFOUND;
+		goto err;
+	}
 	if (access(info_path, R_OK) != 0) {
 		DEBUG("Can't found file %s", info_path);
 		http_err_code = HTTP_NOTFOUND;
 		goto err;
 	}
 
-	sprintf(prikey_path, DIR_UUID_FORMAT, opt_tmp_dir,
-		uuid[0], uuid[1], uuid[2], uuid[3], uuid[4], "pri");
+	if (make_uuid_path(prikey_path, sizeof(prikey_path), opt_tmp_dir, uuid, "pri") != 0) {
+		http_err_code = HTTP_NOTFOUND;
+		goto err;
+	}
 	if (access(prikey_path, W_OK | R_OK) != 0) {
 		DEBUG("Can't found file %s", prikey_path);
 		http_err_code = HTTP_NOTFOUND;
 		goto err;
 	}
 
-	sprintf(pubkey_path, DIR_UUID_FORMAT, opt_tmp_dir,
-		uuid[0], uuid[1], uuid[2], uuid[3], uuid[4], "pub");
+	if (make_uuid_path(pubkey_path, sizeof(pubkey_path), opt_tmp_dir, uuid, "pub") != 0) {
+		http_err_code = HTTP_NOTFOUND;
+		goto err;
+	}
 	if (access(pubkey_path, W_OK | R_OK) != 0) {
 		DEBUG("Can't found file %s", pubkey_path);
 		http_err_code = HTTP_NOTFOUND;
@@ -710,11 +928,17 @@ static void web_proxy_cb(struct evhttp_request *req, void *arg)
 		goto err;
 	}
 
-	pthread_mutex_init(&ps->mutex,NULL);
+	pthread_mutex_init(&ps->mutex, NULL);
+	ps->sock = LIBSSH2_INVALID_SOCKET;
 	ps->user = q_user; q_user = NULL;
 	ps->keypass = q_pass; q_pass = NULL;
 	ps->record = q_record;
-	ps->port = atoi(p+1);
+	int port_num = atoi(p+1);
+	if (port_num <= 0 || port_num > 65535) {
+		DEBUG("Invalid ssh port in %s", info_path);
+		goto err;
+	}
+	ps->port = (in_port_t)port_num;
 	*p = '\0';
 	ps->server_ip = strdup(buf);
 	ps->pubkey = strdup(pubkey_path);
@@ -731,11 +955,39 @@ static void web_proxy_cb(struct evhttp_request *req, void *arg)
 
 	fclose(f); f = NULL;
 
+	// Get peer address from the HTTP connection before WebSocket takes it over
+	evcon = evhttp_request_get_connection(req);
+	if (!evcon) {
+		DEBUG("Can't get HTTP connection for %s", req->remote_host);
+		goto err;
+	}
+	http_bev = evhttp_connection_get_bufferevent(evcon);
+	if (!http_bev) {
+		DEBUG("Can't get HTTP bufferevent for %s", req->remote_host);
+		goto err;
+	}
+	fd = bufferevent_getfd(http_bev);
+	len = sizeof(addr);
+	if (getpeername(fd, (struct sockaddr *)&addr, &len) != 0) {
+		DEBUG("Can't get peer address - %s", strerror(errno));
+		goto err;
+	}
+	addr2str((struct sockaddr *)&addr, ps->name, sizeof(ps->name));
+
+	size_t l = strlen(buf);
+	while (l > 0 && isspace((unsigned char)buf[l-1])) { buf[l-1] = 0; l--; } // trim right
+	if (l == 0 || strncmp(ps->name, buf, l) != 0 || ps->name[l] != ':') {
+		DEBUG("Unknown client [%s] try connect, need [%s], drop connection", ps->name, buf);
+		http_err_code = HTTP_FORBIDDEN;
+		goto err;
+	}
+	DEBUG("New client joined from [%s]", ps->name);
+
+	// Client verified: consume control file and create SSH session
 	if (-1 == remove(info_path)) {
 		DEBUG("Can't remove file %s - %s", info_path, strerror(errno));
 	};
 
-	// Create SSH session
 	if (0 != up_ssh_session(ps)) {
 		DEBUG("Failed to create ssh session");
 		goto err;
@@ -746,62 +998,50 @@ static void web_proxy_cb(struct evhttp_request *req, void *arg)
 		goto err;
 	}
 
-	// Start thread
-	rc = pthread_create(&ps->th, NULL, ssh_session_read_thread, (void *)ps);
-	if (rc != 0) {
-		DEBUG("Unable create pthread for %s@%s:%d", ps->user, ps->server_ip, ps->port);
+	// Arm event-driven SSH I/O in the same event loop as WebSocket
+	ps->ssh_out = evbuffer_new();
+	ps->ssh_read_ev = event_new(base, ps->sock, EV_READ | EV_PERSIST,
+		ssh_read_cb, ps);
+	ps->ssh_write_ev = event_new(base, ps->sock, EV_WRITE | EV_PERSIST,
+		ssh_write_cb, ps);
+	ps->retry_ev = evtimer_new(base, retry_read_cb, ps);
+	if (!ps->ssh_out || !ps->ssh_read_ev || !ps->ssh_write_ev || !ps->retry_ev) {
+		DEBUG("Can't allocate libevent objects for ssh session");
 		goto err;
 	}
-	DEBUG("Start ssh channel thread for %s@%s:%d", ps->user, ps->server_ip, ps->port);
-
-/*
-	// TODO join or detach ?!
-	rc = pthread_detach(ps->th);
-	if (rc != 0) {
-		DEBUG("Can't detach pthread for %s@%s:%d", sess->user, sess->server_ip, sess->port);
-		return 1;
-	}
-*/
 
 	// Add to list
 	pthread_mutex_lock(&proxy_session_list_mutex);
 		ps->next = proxy_session_list;
 		if (proxy_session_list) proxy_session_list->prev = ps;
 		proxy_session_list = ps;
+		ps->in_list = 1;
 	pthread_mutex_unlock(&proxy_session_list_mutex);
 
-	// Create WebSocket
+	// Create WebSocket. On success evws_new_session owns req.
 	ps->evws = evws_new_session(req, websocket_msg_cb, ps, 0);
 	if (!ps->evws) {
 		DEBUG("Failed to create websocket session");
-		goto err;
+		goto err_ws;
 	}
-
-	fd = bufferevent_getfd(evws_connection_get_bufferevent(ps->evws));
-
-	len = sizeof(addr);
-	getpeername(fd, (struct sockaddr *)&addr, &len);
-	addr2str((struct sockaddr *)&addr, ps->name, sizeof(ps->name));
 
 	evws_connection_set_closecb(ps->evws, websocket_close_cb, ps);
+	ps->websocket_state = WS_STATE_WORK;
 
-	size_t l = strlen(buf);
-	while (l-1 > 0 && isspace(buf[l-1])) { buf[l-1] = 0; l--; } // trim right
-	if (strncmp(ps->name, buf, l) == 0 && ps->name[l] == ':') {
-		DEBUG("New client joined from [%s]", ps->name);
-		ps->websocket_state = WS_STATE_WORK;
-	} else {
-		DEBUG("Unknown client [%s] try connect, need [%s], drop connection", ps->name, buf);
-		evws_close(ps->evws, WS_CR_NORMAL);
-	}
+	// Open session record now that client address and WebSocket are ready
+	record_open(ps);
+	event_add(ps->ssh_read_ev, NULL);
 
+	goto exit;
+err_ws:
+	// req was already consumed/freed by evws_new_session()
+	proxy_session_free(ps);
+	ps = NULL;
 	goto exit;
 err:
 	evhttp_send_error(req, http_err_code, NULL);
 	if (ps) {
-		clean_ssh_channel(ps);
-		clean_ssh_session(ps);
-		free(ps);
+		proxy_session_free(ps);
 	}
 
 exit:
@@ -809,32 +1049,6 @@ exit:
 	if (q_user) free(q_user);
 	if (q_pass) free(q_pass);
 	if (f) fclose(f);
-
-	// Garbage cleaner
-	pthread_mutex_lock(&proxy_session_list_mutex);
-	if (proxy_session_list) {
-		struct proxy_session *s = proxy_session_list;
-		while (s) {
-			struct proxy_session *o = NULL;
-			if (
-				WS_STATE_CLOSED == s->websocket_state
-				&& SSH_STATE_CLOSED == s->ssh_state
-			) {
-				o = s;
-				if (!s->prev)
-					proxy_session_list = s->next;
-				else
-					s->prev->next = s->next;
-				if (s->next) s->next->prev = s->prev;
-			}
-			s = s->next;
-			if (o) {
-				DEBUG("Clean memory from garbage session");
-				free(o);
-			}
-		}
-	}
-	pthread_mutex_unlock(&proxy_session_list_mutex);
 } // web_proxy_cb()
 
 
@@ -884,17 +1098,19 @@ web_status_cb(struct evhttp_request *req, void *arg)
 	evbuffer_add_printf(evb, "<p><b>Sessions</b>:<br><ol>");
 	pthread_mutex_lock(&proxy_session_list_mutex);
 	struct proxy_session *w = proxy_session_list;
-	char buf[256];
+	char buf[1024];
 	int c = 0;
 	while (w) {
 		evbuffer_add_printf(evb, "<li>");
 		pthread_mutex_lock(&w->mutex);
 
-		sprintf(buf, DIR_UUID_FORMAT, opt_tmp_dir,
-			w->uuid[0], w->uuid[1], w->uuid[2],
-			w->uuid[3], w->uuid[4],"sshtmp");
+		if (make_uuid_path(buf, sizeof(buf), opt_tmp_dir, w->uuid, "sshtmp") != 0)
+			snprintf(buf, sizeof(buf), "(path too long)");
 
-		evbuffer_add_printf(evb, "%s<br>%s@%s from %s",buf, w->user, w->server_ip, w->name);
+		evbuffer_add_printf(evb, "%s<br>%s@%s from %s", buf,
+			w->user ? w->user : "(closed)",
+			w->server_ip ? w->server_ip : "(closed)",
+			w->name);
 		evbuffer_add_printf(evb, " SSH_");
 		switch (w->ssh_state) {
 			case SSH_STATE_UNKNOWN: evbuffer_add_printf(evb, "UNKNOWN"); break;
