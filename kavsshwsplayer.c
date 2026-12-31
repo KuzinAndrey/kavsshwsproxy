@@ -410,6 +410,27 @@ player_send_current(struct proxy_player *self)
 			}
 			free(buf64);
 		}
+	} else if (self->websocket_state == 1 && self->evws &&
+	    strcmp(self->cur_tag, "RZ") == 0 &&
+	    self->cur_len == sizeof(int) * 2 && self->cur_data) {
+		int dims[2];
+		double d_now = self->cur_tv.tv_sec + self->cur_tv.tv_usec / 1000000.0;
+		struct json_object *js;
+		memcpy(dims, self->cur_data, sizeof(dims));
+		if (dims[0] > 0 && dims[1] > 0) {
+			js = json_object_new_object();
+			if (js) {
+				json_object_object_add(js, "time",
+					json_object_new_double(d_now - self->d_start));
+				json_object_object_add(js, "cols",
+					json_object_new_int(dims[0]));
+				json_object_object_add(js, "rows",
+					json_object_new_int(dims[1]));
+				evws_send_text(self->evws, json_object_to_json_string_ext(js,
+					JSON_C_TO_STRING_NOSLASHESCAPE | JSON_C_TO_STRING_PLAIN));
+				json_object_put(js);
+			}
+		}
 	}
 
 	self->has_entry = 0;

@@ -67,6 +67,9 @@ try {
 					if (typeof(o.data) !== 'undefined' && term) {
 						term.write(new TextDecoder('utf-8').decode(base64ToBytes(o.data)));
 					}
+					if (typeof(o.cols) !== 'undefined' && typeof(o.rows) !== 'undefined' && term) {
+						term.resize(o.cols, o.rows);
+					}
 					if (typeof(o.time) !== 'undefined') {
 						time_el.innerHTML = (Math.round(o.time * 100) / 100).toFixed(2);
 					}
