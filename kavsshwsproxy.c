@@ -143,6 +143,7 @@ struct proxy_session {
 	struct event *ssh_write_ev;
 	struct event *retry_ev;
 	struct event *setup_timeout_ev;
+	struct event *keepalive_ev;
 	struct evbuffer *ssh_out;
 	int in_list;
 };
@@ -167,6 +168,7 @@ static void record_open(struct proxy_session *sess);
 static void ssh_setup_step(struct proxy_session *self);
 static void ssh_read_cb(evutil_socket_t fd, short what, void *arg);
 static void ssh_write_cb(evutil_socket_t fd, short what, void *arg);
+static void ssh_keepalive_cb(evutil_socket_t fd, short what, void *arg);
 
 // Call back for incoming websocket data write to ssh channel
 static void
@@ -282,6 +284,56 @@ void clean_ssh_channel(struct proxy_session *sess) {
 	libssh2_channel_free(sess->channel);
 	sess->channel = NULL;
 } // clean_ssh_channel()
+
+static void
+ssh_cleanup_key_files(struct proxy_session *sess)
+{
+	if (!sess || sess->auth_keys_removed)
+		return;
+
+	if (sess->pubkey) {
+		if (-1 == remove(sess->pubkey))
+			DEBUG("Can't remove file %s - %s", sess->pubkey, strerror(errno));
+	}
+	if (sess->prikey) {
+		if (-1 == remove(sess->prikey))
+			DEBUG("Can't remove file %s - %s", sess->prikey, strerror(errno));
+	}
+	if (sess->keypass) {
+		char *p = sess->keypass;
+		while (*p != 0) { *p = '*'; p++; }
+		free(sess->keypass);
+		sess->keypass = NULL;
+	}
+	sess->auth_keys_removed = 1;
+}
+
+static void
+ssh_keepalive_cb(evutil_socket_t fd, short what, void *arg)
+{
+	struct proxy_session *sess = arg;
+	int rc, next = 0;
+	struct timeval tv;
+	(void)fd;
+	(void)what;
+
+	if (sess->ssh_state != SSH_STATE_WORK || !sess->session)
+		return;
+
+	rc = libssh2_keepalive_send(sess->session, &next);
+	if (rc < 0 && rc != LIBSSH2_ERROR_EAGAIN) {
+		DEBUG("SSH keepalive failed for %s@%s - %d",
+			sess->user, sess->server_ip, rc);
+		proxy_session_fail_ssh(sess);
+		return;
+	}
+	if (next < 1)
+		next = 1;
+	tv.tv_sec = next;
+	tv.tv_usec = 0;
+	if (sess->keepalive_ev)
+		evtimer_add(sess->keepalive_ev, &tv);
+}
 
 static void
 ssh_setup_wait(struct proxy_session *sess, int dirs)
@@ -488,19 +540,7 @@ ssh_setup_step(struct proxy_session *sess)
 						sess->session));
 				return;
 			}
-			if (!sess->auth_keys_removed) {
-				if (-1 == remove(sess->pubkey))
-					DEBUG("Can't remove file %s - %s", sess->pubkey, strerror(errno));
-				if (-1 == remove(sess->prikey))
-					DEBUG("Can't remove file %s - %s", sess->prikey, strerror(errno));
-				if (sess->keypass) {
-					char *p = sess->keypass;
-					while (*p != 0) { *p = '*'; p++; }
-					free(sess->keypass);
-					sess->keypass = NULL;
-				}
-				sess->auth_keys_removed = 1;
-			}
+			ssh_cleanup_key_files(sess);
 			if (rc) {
 				rc = libssh2_session_last_error(sess->session,
 					&err, NULL, 0);
@@ -646,6 +686,10 @@ ssh_setup_step(struct proxy_session *sess)
 				if (sess->ssh_write_ev)
 					event_del(sess->ssh_write_ev);
 				record_open(sess);
+				if (sess->keepalive_ev) {
+					struct timeval tv = { 30, 0 };
+					evtimer_add(sess->keepalive_ev, &tv);
+				}
 				if (sess->ssh_read_ev)
 					event_add(sess->ssh_read_ev, NULL);
 				ssh_flush_write(sess);
@@ -806,11 +850,17 @@ proxy_session_shutdown_ssh(struct proxy_session *sess)
 		event_free(sess->setup_timeout_ev);
 		sess->setup_timeout_ev = NULL;
 	}
+	if (sess->keepalive_ev) {
+		event_del(sess->keepalive_ev);
+		event_free(sess->keepalive_ev);
+		sess->keepalive_ev = NULL;
+	}
 	if (sess->ssh_out) {
 		evbuffer_free(sess->ssh_out);
 		sess->ssh_out = NULL;
 	}
 
+	ssh_cleanup_key_files(sess);
 	clean_ssh_channel(sess);
 	clean_ssh_session(sess);
 	record_close(sess);
@@ -1025,8 +1075,10 @@ static void web_proxy_cb(struct evhttp_request *req, void *arg)
 
 	// Check GET variables
 	struct evkeyvalq get_vars;
+	int parsed_vars = 0;
 	if (uri && evhttp_parse_query(req->uri, &get_vars) == 0) {
 		const char *v;
+		parsed_vars = 1;
 		if ((v = evhttp_find_header(&get_vars, "uuid")) != NULL) q_uuid = strdup(v);
 		if ((v = evhttp_find_header(&get_vars, "user")) != NULL) q_user = strdup(v);
 		if ((v = evhttp_find_header(&get_vars, "pass")) != NULL) q_pass = strdup(v);
@@ -1034,7 +1086,8 @@ static void web_proxy_cb(struct evhttp_request *req, void *arg)
 		if ((v = evhttp_find_header(&get_vars, "cols")) != NULL) q_cols = atoi(v);
 		if ((v = evhttp_find_header(&get_vars, "rows")) != NULL) q_rows = atoi(v);
 	};
-	evhttp_clear_headers(&get_vars);
+	if (parsed_vars)
+		evhttp_clear_headers(&get_vars);
 
 	if (!q_uuid || !q_user || !q_pass) {
 		DEBUG("Not found user, pass or uuid in request from %s", req->remote_host);
@@ -1169,8 +1222,9 @@ static void web_proxy_cb(struct evhttp_request *req, void *arg)
 		ssh_write_cb, ps);
 	ps->retry_ev = evtimer_new(base, retry_read_cb, ps);
 	ps->setup_timeout_ev = evtimer_new(base, ssh_setup_timeout_cb, ps);
+	ps->keepalive_ev = evtimer_new(base, ssh_keepalive_cb, ps);
 	if (!ps->ssh_out || !ps->ssh_read_ev || !ps->ssh_write_ev ||
-	    !ps->retry_ev || !ps->setup_timeout_ev) {
+	    !ps->retry_ev || !ps->setup_timeout_ev || !ps->keepalive_ev) {
 		DEBUG("Can't allocate libevent objects for ssh session");
 		goto err;
 	}
@@ -1216,6 +1270,25 @@ exit:
 
 
 static void
+html_escape_add(struct evbuffer *evb, const char *str)
+{
+	const unsigned char *p;
+
+	if (!str)
+		str = "";
+	for (p = (const unsigned char *)str; *p; p++) {
+		switch (*p) {
+		case '&': evbuffer_add(evb, "&amp;", 5); break;
+		case '<': evbuffer_add(evb, "&lt;", 4); break;
+		case '>': evbuffer_add(evb, "&gt;", 4); break;
+		case '"': evbuffer_add(evb, "&quot;", 6); break;
+		case '\'': evbuffer_add(evb, "&#39;", 5); break;
+		default: evbuffer_add(evb, p, 1); break;
+		}
+	}
+}
+
+static void
 web_root_cb(struct evhttp_request *req, void *arg)
 {
 	struct evbuffer *evb;
@@ -1256,7 +1329,9 @@ web_status_cb(struct evhttp_request *req, void *arg)
 	evbuffer_add_printf(evb, "<html><body>");
 	evbuffer_add_printf(evb, "<h3>%s v%s</h3>", PROJECT_NAME, PROJECT_VERSION);
 
-	evbuffer_add_printf(evb, "<p>Your IP: %s<br>", req->remote_host);
+	evbuffer_add_printf(evb, "<p>Your IP: ");
+	html_escape_add(evb, req->remote_host);
+	evbuffer_add_printf(evb, "<br>");
 
 	evbuffer_add_printf(evb, "<p><b>Sessions</b>:<br><ol>");
 	pthread_mutex_lock(&proxy_session_list_mutex);
@@ -1270,10 +1345,13 @@ web_status_cb(struct evhttp_request *req, void *arg)
 		if (make_uuid_path(buf, sizeof(buf), opt_tmp_dir, w->uuid, "sshtmp") != 0)
 			snprintf(buf, sizeof(buf), "(path too long)");
 
-		evbuffer_add_printf(evb, "%s<br>%s@%s from %s", buf,
-			w->user ? w->user : "(closed)",
-			w->server_ip ? w->server_ip : "(closed)",
-			w->name);
+		html_escape_add(evb, buf);
+		evbuffer_add_printf(evb, "<br>");
+		html_escape_add(evb, w->user ? w->user : "(closed)");
+		evbuffer_add_printf(evb, "@");
+		html_escape_add(evb, w->server_ip ? w->server_ip : "(closed)");
+		evbuffer_add_printf(evb, " from ");
+		html_escape_add(evb, w->name);
 		evbuffer_add_printf(evb, " SSH_");
 		switch (w->ssh_state) {
 			case SSH_STATE_UNKNOWN: evbuffer_add_printf(evb, "UNKNOWN"); break;
@@ -1398,6 +1476,9 @@ main(int argc, char **argv)
 	}
 
 	// TODO check directories opt_tmp_dir, opt_records_dir for existance
+
+	// Ignore SIGPIPE: SSH/WebSocket peers may close connections while writing
+	signal(SIGPIPE, SIG_IGN);
 
 	openlog(argv[0], LOG_PID, LOG_DAEMON);
 
