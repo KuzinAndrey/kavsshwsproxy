@@ -30,8 +30,8 @@ Usage: ./kavsshwsproxy [options]
 	-a <fullchain.pem> - fullchain SSL cert PEM file (default: "fullchain.pem")
 	-b <primary> - primary SSL cert PEM file (default: "prikey.pem")
 	-x <termtype> - SSH PTY terminal type (ex. xterm-color, ansi, vt100 ...)
-	-d <records_dir> - path to directory with records (default: "/tmp/records")
-	-s <suffix> - records file suffix (default: "sshproxyrec.gz")
+	-t <tmp_dir> - temporary files dir (default: "/tmp")
+	-r <records_dir> - dir for save records (default: "/tmp/records")
 ```
 
 ## Prepare libraries for build
