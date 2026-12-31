@@ -3,8 +3,13 @@
 <head>
 <meta charset="utf-8">
 <link rel="stylesheet" href="node_modules/@xterm/xterm/css/xterm.css" />
+<style>
+html, body { margin: 0; padding: 0; height: 100%; background: #000; }
+#terminal { width: 100%; height: 100%; }
+</style>
 <script src="node_modules/@xterm/xterm/lib/xterm.js"></script>
 <script src="node_modules/@xterm/addon-attach/lib/addon-attach.js"></script>
+<script src="node_modules/@xterm/addon-fit/lib/addon-fit.js"></script>
 </head>
 <body>
 <div id="terminal"></div>
@@ -21,14 +26,31 @@ try {
 	}
 	var wsPort = params.get("wsport") || "6970";
 	var wsProto = window.location.protocol === "https:" ? "wss:" : "ws:";
-	var cols = parseInt(params.get("cols"), 10) || 120;
-	var rows = parseInt(params.get("rows"), 10) || 40;
 
-	var term = new Terminal({ cols: cols, rows: rows });
+	var websocket = null;
+	var term = new Terminal();
+	var fitAddon = new FitAddon.FitAddon();
+	term.loadAddon(fitAddon);
 	term.open(document.getElementById("terminal"));
+	fitAddon.fit();
 	term.focus();
 
-	var websocket = new WebSocket(
+	function sendResize() {
+		if (websocket && websocket.readyState === WebSocket.OPEN) {
+			websocket.send(new TextEncoder().encode(
+				"RESIZE " + term.cols + " " + term.rows
+			));
+		}
+	}
+
+	term.onResize(function() {
+		sendResize();
+	});
+	window.addEventListener("resize", function() {
+		fitAddon.fit();
+	});
+
+	websocket = new WebSocket(
 		wsProto + "//" + window.location.hostname + ":" + wsPort + "/proxy" +
 		"?uuid=" + encodeURIComponent(uuid) +
 		"&user=" + encodeURIComponent(user) +
@@ -36,6 +58,9 @@ try {
 		"&cols=" + term.cols +
 		"&rows=" + term.rows
 	);
+	websocket.onopen = function() {
+		sendResize();
+	};
 	term.loadAddon(new AttachAddon.AttachAddon(websocket));
 	websocket.onclose = function(evt) {
 		term.dispose();
