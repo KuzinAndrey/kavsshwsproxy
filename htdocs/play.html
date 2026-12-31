@@ -1,6 +1,7 @@
 <!doctype html>
 <html>
 <head>
+<meta charset="utf-8">
 <link rel="stylesheet" href="node_modules/@xterm/xterm/css/xterm.css" />
 <script src="node_modules/@xterm/xterm/lib/xterm.js"></script>
 <script src="node_modules/@xterm/addon-attach/lib/addon-attach.js"></script>
@@ -24,36 +25,46 @@ function base64ToBytes(base64) {
 try {
 	var term = null;
 	var websocket = null;
-//	var uuid = "9b072417-08f9-4a74-bd43-19ad103999c7";
-	var uuid = "4fa5c9c3-b485-4f19-b93e-01e7416b1111";
+	var params = new URLSearchParams(window.location.search);
+	var uuid = params.get("uuid");
+	var pass = params.get("pass");
+	if (!uuid || !pass) {
+		throw Error("Required query parameters: uuid, pass");
+	}
+	var wsPort = params.get("wsport") || "6971";
+	var wsProto = window.location.protocol === "https:" ? "wss:" : "ws:";
 	var time_el = document.getElementById('btime');
 
-	var pass = "nopass";
 	if (!window["WebSocket"]) throw Error("Your browser does not support WebSockets");
 
-	websocket = new WebSocket("wss://192.168.2.23:6971/play?uuid="+uuid+"&pass="+pass);
+	websocket = new WebSocket(
+		wsProto + "//" + window.location.hostname + ":" + wsPort + "/play" +
+		"?uuid=" + encodeURIComponent(uuid) +
+		"&pass=" + encodeURIComponent(pass)
+	);
 
 	if (websocket) {
 		websocket.onclose = function(evt) {
 			if (term) term.dispose();
+			term = null;
 			websocket = null;
 			document.getElementById('info').innerHTML = 'no';
 			time_el.innerHTML = '';
 		}
 		websocket.onmessage = (event) => {
-			// console.log(event.data);
 			try {
 				let o = JSON.parse(event.data);
 				if (typeof(o.info) !== 'undefined') {
 					let t = document.getElementById('terminal');
 					let i = document.getElementById('info');
 					if (t && i) {
+						if (term) term.dispose();
 						term = new Terminal({cursorBlink: true, enableBold: true, cols: o.cols, rows: o.rows});
 						term.open(t);
 						i.innerHTML = o.uuid + ", " + o.user + "@" + o.server_ip + ":" + o.server_port;
 					}
 				} else {
-					if (typeof(o.data) !== 'undefined') {
+					if (typeof(o.data) !== 'undefined' && term) {
 						term.write(new TextDecoder('utf-8').decode(base64ToBytes(o.data)));
 					}
 					if (typeof(o.time) !== 'undefined') {
