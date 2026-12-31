@@ -114,9 +114,17 @@ struct proxy_session {
 	LIBSSH2_CHANNEL *channel;
 	enum {
 		SSH_STATE_UNKNOWN,
+		SSH_STATE_CONNECTING,
+		SSH_STATE_HANDSHAKE,
+		SSH_STATE_AUTH,
+		SSH_STATE_CHANNEL,
 		SSH_STATE_WORK,
 		SSH_STATE_CLOSED,
 	} ssh_state;
+	int auth_stage;
+	int channel_stage;
+	int pty_term_index;
+	int auth_keys_removed;
 
 	struct evws_connection *evws;
 	char name[INET6_ADDRSTRLEN];
@@ -134,6 +142,7 @@ struct proxy_session {
 	struct event *ssh_read_ev;
 	struct event *ssh_write_ev;
 	struct event *retry_ev;
+	struct event *setup_timeout_ev;
 	struct evbuffer *ssh_out;
 	int in_list;
 };
@@ -142,9 +151,22 @@ static pthread_mutex_t proxy_session_list_mutex = PTHREAD_MUTEX_INITIALIZER;
 static struct proxy_session *proxy_session_list = NULL;
 int terminate = 0;
 
+#define SSH_SETUP_TIMEOUT_SEC 20
+#define SSH_OUTPUT_HIGH_WATER (1024 * 1024)
+
+static const char *ssh_term_list[] = {
+	"xterm-color", "vt100", "linux", "xterm",
+	"xterm-256color", "linux", "ansi", "vanilla", NULL
+};
+
 static void ssh_flush_write(struct proxy_session *self);
 static void proxy_session_shutdown_ssh(struct proxy_session *sess);
 static void proxy_session_free(struct proxy_session *sess);
+static void proxy_session_fail_ssh(struct proxy_session *self);
+static void record_open(struct proxy_session *sess);
+static void ssh_setup_step(struct proxy_session *self);
+static void ssh_read_cb(evutil_socket_t fd, short what, void *arg);
+static void ssh_write_cb(evutil_socket_t fd, short what, void *arg);
 
 // Call back for incoming websocket data write to ssh channel
 static void
@@ -153,7 +175,7 @@ websocket_msg_cb(struct evws_connection *evws, int type, const unsigned char *da
 {
 	struct proxy_session *self = arg;
 
-	if (self->ssh_state != SSH_STATE_WORK) {
+	if (self->ssh_state == SSH_STATE_CLOSED) {
 		DEBUG("SSH is closed, close websocket %s too", self->name);
 		evws_close(evws, WS_CR_NORMAL);
 		return;
@@ -164,10 +186,16 @@ websocket_msg_cb(struct evws_connection *evws, int type, const unsigned char *da
 	if (!self->ssh_out)
 		return;
 
+	if (evbuffer_get_length(self->ssh_out) + len > SSH_OUTPUT_HIGH_WATER) {
+		DEBUG("Too much pending input for %s, close websocket", self->name);
+		evws_close(evws, WS_CR_NORMAL);
+		return;
+	}
 	if (evbuffer_add(self->ssh_out, data, len) != 0)
 		return;
 
-	ssh_flush_write(self);
+	if (self->ssh_state == SSH_STATE_WORK)
+		ssh_flush_write(self);
 } // websocket_msg_cb()
 
 static void
@@ -228,23 +256,6 @@ static struct bufferevent *bevcb(struct event_base *base, void *arg) {
 } // bevcb()
 
 
-static int ssh_waitsocket(libssh2_socket_t socket_fd, LIBSSH2_SESSION *session)
-{
-	struct timeval timeout = { .tv_sec = 1, .tv_usec = 100000 };
-	fd_set fd;
-	fd_set *writefd = NULL;
-	fd_set *readfd = NULL;
-	int dir;
-
-	FD_ZERO(&fd);
-	FD_SET(socket_fd, &fd);
-	dir = libssh2_session_block_directions(session);
-	if(dir & LIBSSH2_SESSION_BLOCK_INBOUND) readfd = &fd;
-	if(dir & LIBSSH2_SESSION_BLOCK_OUTBOUND) writefd = &fd;
-	return select((int)(socket_fd + 1), readfd, writefd, NULL, &timeout);
-} // ssh_waitsocket()
-
-
 void clean_ssh_session(struct proxy_session *sess) {
 	if (!sess) return;
 
@@ -262,245 +273,392 @@ void clean_ssh_session(struct proxy_session *sess) {
 	}
 
 	sess->ssh_state = SSH_STATE_CLOSED;
-} // clean_proxy_session()
+} // clean_ssh_session()
 
+void clean_ssh_channel(struct proxy_session *sess) {
+	if (!sess || !sess->session || !sess->channel) return;
 
-int up_ssh_session(struct proxy_session *sess) {
-	int rc = 0;
-	char *err = NULL;
+	// Session is non-blocking; don't wait for graceful channel close here.
+	libssh2_channel_free(sess->channel);
+	sess->channel = NULL;
+} // clean_ssh_channel()
+
+static void
+ssh_setup_wait(struct proxy_session *sess, int dirs)
+{
+	int events = 0;
+
+	if (sess->ssh_read_ev)
+		event_del(sess->ssh_read_ev);
+	if (sess->ssh_write_ev)
+		event_del(sess->ssh_write_ev);
+
+	if (dirs & LIBSSH2_SESSION_BLOCK_INBOUND)
+		events |= EV_READ;
+	if (dirs & LIBSSH2_SESSION_BLOCK_OUTBOUND)
+		events |= EV_WRITE;
+	if (!events)
+		events = EV_READ;
+
+	if ((events & EV_READ) && sess->ssh_read_ev)
+		event_add(sess->ssh_read_ev, NULL);
+	if ((events & EV_WRITE) && sess->ssh_write_ev)
+		event_add(sess->ssh_write_ev, NULL);
+}
+
+static void
+ssh_setup_fail(struct proxy_session *sess, const char *reason)
+{
+	if (!sess)
+		return;
+	DEBUG("SSH setup failed for %s@%s:%d - %s",
+		sess->user ? sess->user : "(null)",
+		sess->server_ip ? sess->server_ip : "(null)",
+		sess->port, reason);
+	proxy_session_fail_ssh(sess);
+}
+
+static void
+ssh_setup_timeout_cb(evutil_socket_t fd, short what, void *arg)
+{
+	struct proxy_session *sess = arg;
+	(void)fd;
+	(void)what;
+	if (sess->ssh_state == SSH_STATE_WORK || sess->ssh_state == SSH_STATE_CLOSED)
+		return;
+	ssh_setup_fail(sess, "timeout");
+}
+
+static void
+ssh_setup_start(struct proxy_session *sess)
+{
+	int rc;
 
 	if (!sess->user || !sess->keypass || !sess->server_ip) {
-		DEBUG("No some SSH session parameters");
-		goto return_error;
+		ssh_setup_fail(sess, "missing ssh session parameters");
+		return;
 	}
 
 	sess->sin.sin_family = AF_INET;
 	sess->sin.sin_addr.s_addr = inet_addr(sess->server_ip);
 	if (INADDR_NONE == sess->sin.sin_addr.s_addr) {
-		DEBUG("Can't parse server ip \"%s\" for ssh session", sess->server_ip);
-		goto return_error;
+		ssh_setup_fail(sess, "can't parse server ip");
+		return;
 	}
 
 	sess->sock = socket(PF_INET, SOCK_STREAM, IPPROTO_TCP);
 	if (sess->sock == LIBSSH2_INVALID_SOCKET) {
-		DEBUG("Can't create socket for ssh session");
-		goto return_error;
+		ssh_setup_fail(sess, "can't create socket");
+		return;
+	}
+	if (evutil_make_socket_nonblocking(sess->sock) < 0) {
+		ssh_setup_fail(sess, "can't make socket non-blocking");
+		return;
+	}
+	if (sess->ssh_read_ev) {
+		event_assign(sess->ssh_read_ev, base, sess->sock,
+			EV_READ | EV_PERSIST, ssh_read_cb, sess);
+	}
+	if (sess->ssh_write_ev) {
+		event_assign(sess->ssh_write_ev, base, sess->sock,
+			EV_WRITE | EV_PERSIST, ssh_write_cb, sess);
 	}
 
 	sess->sin.sin_port = htons(sess->port);
-	if (connect(sess->sock, (struct sockaddr*)(&sess->sin), sizeof(struct sockaddr_in))) {
-		DEBUG("Can't make tcp connection to %s:%d - %s",
-			inet_ntoa(sess->sin.sin_addr), ntohs(sess->sin.sin_port),
-			strerror(errno));
-		goto return_error;
-	}
-
 	DEBUG("Try make SSH connection to %s:%d",
 		inet_ntoa(sess->sin.sin_addr), ntohs(sess->sin.sin_port));
 
-	sess->session = libssh2_session_init();
-	if (!sess->session) {
-		DEBUG("Can't init SSH session");
-		goto return_error;
-	}
-
-	libssh2_session_set_blocking(sess->session, 0); // non-blocking mode
-	libssh2_keepalive_config(sess->session, 1, 30);
-
-	while ((rc = libssh2_session_handshake(sess->session, sess->sock)) ==
-		LIBSSH2_ERROR_EAGAIN) {
-		ssh_waitsocket(sess->sock, sess->session);
-	}
-	if (rc) {
-		DEBUG("Can't make ssh handshake - %d", rc);
-		goto return_error;
-	}
-
-	const char *fingerprint = libssh2_hostkey_hash(sess->session,
-		LIBSSH2_HOSTKEY_HASH_SHA1);
-	if (!fingerprint) {
-		DEBUG("Can't get SSH server SHA1 fingerprint");
-		goto return_error;
-	}
-
-	// // TODO write to buffer
-	// DEBUG("SSH server fingerprint: ");
-	// for (int i = 0; i < LIBSSH2_HOSTKEY_HASH_SHA1_LEN; i++)
-	// 	DEBUG("%02X", (unsigned char)fingerprint[i]);
-	// DEBUG("\n");
-
-	char *userauthlist = NULL;
-	do {
-		userauthlist = libssh2_userauth_list(sess->session, sess->user, strlen(sess->user));
-		if (userauthlist ||
-			LIBSSH2_ERROR_EAGAIN != libssh2_session_last_error(
-				sess->session, NULL, NULL, 0)) break;
-
-		ssh_waitsocket(sess->sock, sess->session);
-	} while(1);
-	if (!userauthlist) {
-		DEBUG("Can't get SSH auth methods list for user \"%s\"", sess->user);
-		goto return_error;
-	}
-
-	DEBUG("SSH auth methods list: %s", userauthlist);
-
-	if (strstr(userauthlist, "publickey") && sess->pubkey && sess->prikey) {
-		DEBUG("Auth as \"%s\" by public key: %s", sess->user, sess->pubkey);
-
-		while ((rc = libssh2_userauth_publickey_fromfile(sess->session,
-			sess->user, sess->pubkey, sess->prikey, sess->keypass))
-			== LIBSSH2_ERROR_EAGAIN) {
-			ssh_waitsocket(sess->sock, sess->session);
-		};
-
-		if (-1 == remove(sess->pubkey)) {
-			DEBUG("Can't remove file %s - %s", sess->pubkey, strerror(errno));
-		};
-
-		if (-1 == remove(sess->prikey)) {
-			DEBUG("Can't remove file %s - %s", sess->prikey, strerror(errno));
-		};
-
-		if (sess->keypass) {
-			char *p = sess->keypass;
-			while (*p != 0) { *p = '*'; p++; }
-			free(sess->keypass);
-			sess->keypass = NULL;
-		}
-
-		if (rc) {
-			DEBUG("Auth by public key failed [%s, %s]", sess->server_ip, sess->user);
-			goto return_error;
-		}
+	rc = connect(sess->sock, (struct sockaddr *)(&sess->sin),
+		sizeof(struct sockaddr_in));
+	if (rc == 0) {
+		sess->ssh_state = SSH_STATE_HANDSHAKE;
+	} else if (errno == EINPROGRESS || errno == EWOULDBLOCK) {
+		sess->ssh_state = SSH_STATE_CONNECTING;
+		ssh_setup_wait(sess, LIBSSH2_SESSION_BLOCK_OUTBOUND);
 	} else {
-		DEBUG("Can't find any valid auth methods [%s]", sess->server_ip);
-		goto return_error;
+		DEBUG("Can't make tcp connection to %s:%d - %s",
+			inet_ntoa(sess->sin.sin_addr), ntohs(sess->sin.sin_port),
+			strerror(errno));
+		ssh_setup_fail(sess, "connect failed");
+		return;
 	}
 
-	DEBUG("Auth successful [%s@%s:%d]", sess->user, sess->server_ip, sess->port);
-	return 0;
-
-return_error:
-	if (sess->session) {
-		rc = libssh2_session_last_error(sess->session, &err, NULL, 0);
-		DEBUG("libssh2 error: %d - %s", rc, err ? err : "(null)");
-	}
-	clean_ssh_session(sess);
-	return 1;
-} // up_ssh_session()
-
-
-void clean_ssh_channel(struct proxy_session *sess) {
-	if (!sess || !sess->session || !sess->channel) return;
-	int rc;
-
-	while (( rc = libssh2_channel_close(sess->channel)) == LIBSSH2_ERROR_EAGAIN) {
-		ssh_waitsocket(sess->sock, sess->session);
+	if (sess->setup_timeout_ev) {
+		struct timeval tv = { SSH_SETUP_TIMEOUT_SEC, 0 };
+		evtimer_add(sess->setup_timeout_ev, &tv);
 	}
 
-	libssh2_channel_free(sess->channel);
-	sess->channel = NULL;
-} // clean_ssh_channel()
+	ssh_setup_step(sess);
+}
 
-
-int up_ssh_channel(struct proxy_session *sess) {
+static void
+ssh_setup_step(struct proxy_session *sess)
+{
 	int rc;
 	char *err = NULL;
-	if (!sess) return 1;
-	if (!sess->session) return 1;
 
-	do {
-		sess->channel = libssh2_channel_open_session(sess->session);
-		if (sess->channel ||
-			LIBSSH2_ERROR_EAGAIN != libssh2_session_last_error(
-				sess->session, NULL, NULL, 0)) break;
+	if (!sess || sess->ssh_state == SSH_STATE_CLOSED ||
+	    sess->ssh_state == SSH_STATE_WORK)
+		return;
 
-		ssh_waitsocket(sess->sock, sess->session);
-	} while(1);
-
-	if (!sess->channel) {
-		rc = libssh2_session_last_error(sess->session, &err, NULL, 0);
-		DEBUG("libssh2 channel error: %d - %s", rc, err);
-		return 1;
-	}
-
-	libssh2_channel_set_blocking(sess->channel, 1);
-
-	char *term_list[] = {"xterm-color", "vt100", "linux", "xterm", "xterm-256color", "linux", "ansi", "vanilla", NULL};
-	char **term = term_list;
-
-	if (opt_ssh_term) term = &opt_ssh_term; // redefine if has in cli
-
-	while (*term) {
-		rc = libssh2_channel_request_pty(sess->channel, *term);
-		if (rc == 0) {
-			DEBUG("%s pty %s on %s@%s","Successfully requested",
-				*term, sess->user, sess->server_ip);
-			libssh2_channel_setenv(sess->channel, "TERM", *term);
+	while (1) {
+		switch (sess->ssh_state) {
+		case SSH_STATE_CONNECTING: {
+			int soerr = 0;
+			socklen_t slen = sizeof(soerr);
+			if (getsockopt(sess->sock, SOL_SOCKET, SO_ERROR,
+					&soerr, &slen) < 0) {
+				ssh_setup_fail(sess, strerror(errno));
+				return;
+			}
+			if (soerr != 0) {
+				ssh_setup_fail(sess, strerror(soerr));
+				return;
+			}
+			DEBUG("SSH TCP connected to %s:%d",
+				sess->server_ip, sess->port);
+			sess->ssh_state = SSH_STATE_HANDSHAKE;
 			break;
 		}
-		if (rc == LIBSSH2_ERROR_EAGAIN) {
-			DEBUG("%s pty %s on %s@%s","Get EAGAIN while request",
-				*term, sess->user, sess->server_ip);
-			ssh_waitsocket(sess->sock, sess->session);
-			continue;
-		} else if (rc < 0) {
-			DEBUG("%s pty %s on %s@%s","Failed requesting",
-				*term, sess->user, sess->server_ip);
-			rc = libssh2_session_last_error(sess->session, &err, NULL, 0);
-			DEBUG("libssh2 error: %d - %s", rc, err);
-		}
-		if (opt_ssh_term) break; // don't try other values if defined in cli
-		term++;
-	} // while term
 
-	if (*term == NULL) {
-		DEBUG("Can't found any pty type on SSH %s@%s", sess->user, sess->server_ip);
-		return 1;
-	}
-
-	// Apply PTY size if not default
-	if (
-		sess->pty_cols != LIBSSH2_TERM_WIDTH
-		|| sess->pty_rows != LIBSSH2_TERM_HEIGHT
-	) {
-		rc = libssh2_channel_request_pty_size(sess->channel,
-			sess->pty_cols, sess->pty_rows);
-		if (rc == 0) {
-			DEBUG("Change pty size on %s@%s to %d x %d",
-				sess->user, sess->server_ip,
-				sess->pty_cols, sess->pty_rows);
-		}
-	}
-
-	libssh2_channel_set_blocking(sess->channel, 1);
-
-	while(1) {
-		rc = libssh2_channel_shell(sess->channel);
-		if (rc == 0) {
-			DEBUG("Successfully requested shell on %s@%s", sess->user, sess->server_ip);
+		case SSH_STATE_HANDSHAKE: {
+			if (!sess->session) {
+				sess->session = libssh2_session_init();
+				if (!sess->session) {
+					ssh_setup_fail(sess, "can't init ssh session");
+					return;
+				}
+				libssh2_session_set_blocking(sess->session, 0);
+				libssh2_keepalive_config(sess->session, 1, 30);
+			}
+			rc = libssh2_session_handshake(sess->session, sess->sock);
+			if (rc == LIBSSH2_ERROR_EAGAIN) {
+				ssh_setup_wait(sess,
+					libssh2_session_block_directions(sess->session));
+				return;
+			}
+			if (rc) {
+				DEBUG("Can't make ssh handshake - %d", rc);
+				ssh_setup_fail(sess, "handshake failed");
+				return;
+			}
+			DEBUG("SSH handshake successful with %s:%d",
+				sess->server_ip, sess->port);
+			sess->ssh_state = SSH_STATE_AUTH;
+			sess->auth_stage = 0;
 			break;
 		}
-		if (rc == LIBSSH2_ERROR_EAGAIN) {
-			DEBUG("Get EAGAIN while requested shell on %s@%s", sess->user, sess->server_ip);
-			ssh_waitsocket(sess->sock, sess->session);
-			continue;
-		} else if (rc < 0) {
-			DEBUG("Unable to request shell on allocated channel %s@%s", sess->user, sess->server_ip);
-			rc = libssh2_session_last_error(sess->session, &err, NULL, 0);
-			DEBUG("libssh2 error: %d - %s", rc, err);
-			return 1;
+
+		case SSH_STATE_AUTH: {
+			if (sess->auth_stage == 0) {
+				char *userauthlist = libssh2_userauth_list(
+					sess->session, sess->user,
+					strlen(sess->user));
+				if (!userauthlist) {
+					rc = libssh2_session_last_error(
+						sess->session, NULL, NULL, 0);
+					if (rc == LIBSSH2_ERROR_EAGAIN) {
+						ssh_setup_wait(sess,
+							libssh2_session_block_directions(
+								sess->session));
+						return;
+					}
+					DEBUG("Can't get SSH auth methods list for user \"%s\"",
+						sess->user);
+					ssh_setup_fail(sess, "auth methods failed");
+					return;
+				}
+				DEBUG("SSH auth methods list: %s", userauthlist);
+				if (!strstr(userauthlist, "publickey") ||
+				    !sess->pubkey || !sess->prikey) {
+					ssh_setup_fail(sess, "no publickey auth");
+					return;
+				}
+				sess->auth_stage = 1;
+			}
+
+			DEBUG("Auth as \"%s\" by public key: %s",
+				sess->user, sess->pubkey);
+			rc = libssh2_userauth_publickey_fromfile(sess->session,
+				sess->user, sess->pubkey, sess->prikey,
+				sess->keypass);
+			if (rc == LIBSSH2_ERROR_EAGAIN) {
+				ssh_setup_wait(sess,
+					libssh2_session_block_directions(
+						sess->session));
+				return;
+			}
+			if (!sess->auth_keys_removed) {
+				if (-1 == remove(sess->pubkey))
+					DEBUG("Can't remove file %s - %s", sess->pubkey, strerror(errno));
+				if (-1 == remove(sess->prikey))
+					DEBUG("Can't remove file %s - %s", sess->prikey, strerror(errno));
+				if (sess->keypass) {
+					char *p = sess->keypass;
+					while (*p != 0) { *p = '*'; p++; }
+					free(sess->keypass);
+					sess->keypass = NULL;
+				}
+				sess->auth_keys_removed = 1;
+			}
+			if (rc) {
+				rc = libssh2_session_last_error(sess->session,
+					&err, NULL, 0);
+				DEBUG("Auth by public key failed [%s@%s] - %d: %s",
+					sess->user, sess->server_ip, rc,
+					err ? err : "(null)");
+				ssh_setup_fail(sess, "auth failed");
+				return;
+			}
+			DEBUG("Auth successful [%s@%s:%d]",
+				sess->user, sess->server_ip, sess->port);
+			sess->ssh_state = SSH_STATE_CHANNEL;
+			sess->channel_stage = 0;
+			break;
+		}
+
+		case SSH_STATE_CHANNEL: {
+			const char *term;
+
+			if (sess->channel_stage == 0) {
+				sess->channel = libssh2_channel_open_session(
+					sess->session);
+				if (!sess->channel) {
+					rc = libssh2_session_last_error(
+						sess->session, &err, NULL, 0);
+					if (rc == LIBSSH2_ERROR_EAGAIN) {
+						ssh_setup_wait(sess,
+							libssh2_session_block_directions(
+								sess->session));
+						return;
+					}
+					DEBUG("libssh2 channel error: %d - %s",
+						rc, err ? err : "(null)");
+					ssh_setup_fail(sess, "channel open failed");
+					return;
+				}
+				libssh2_channel_set_blocking(sess->channel, 0);
+				sess->channel_stage = 1;
+			}
+
+			if (sess->channel_stage == 1) {
+				term = opt_ssh_term
+					? opt_ssh_term
+					: ssh_term_list[sess->pty_term_index];
+				if (!term) {
+					DEBUG("Can't found any pty type on SSH %s@%s",
+						sess->user, sess->server_ip);
+					ssh_setup_fail(sess, "no pty type");
+					return;
+				}
+				rc = libssh2_channel_request_pty(sess->channel, term);
+				if (rc == LIBSSH2_ERROR_EAGAIN) {
+					ssh_setup_wait(sess,
+						libssh2_session_block_directions(
+							sess->session));
+					return;
+				}
+				if (rc == 0) {
+					DEBUG("Successfully requested pty %s on %s@%s",
+						term, sess->user, sess->server_ip);
+					sess->channel_stage = 2;
+				} else {
+					DEBUG("Failed requesting pty %s on %s@%s",
+						term, sess->user, sess->server_ip);
+					if (opt_ssh_term) {
+						ssh_setup_fail(sess, "pty failed");
+						return;
+					}
+					sess->pty_term_index++;
+					continue;
+				}
+			}
+
+			if (sess->channel_stage == 2) {
+				term = opt_ssh_term
+					? opt_ssh_term
+					: ssh_term_list[sess->pty_term_index];
+				rc = libssh2_channel_setenv(sess->channel, "TERM", term);
+				if (rc == LIBSSH2_ERROR_EAGAIN) {
+					ssh_setup_wait(sess,
+						libssh2_session_block_directions(
+							sess->session));
+					return;
+				}
+				if (rc < 0) {
+					DEBUG("Failed setting TERM=%s on %s@%s",
+						term, sess->user, sess->server_ip);
+				}
+				sess->channel_stage = 3;
+			}
+
+			if (sess->channel_stage == 3) {
+				if (sess->pty_cols != LIBSSH2_TERM_WIDTH ||
+				    sess->pty_rows != LIBSSH2_TERM_HEIGHT) {
+					rc = libssh2_channel_request_pty_size(
+						sess->channel, sess->pty_cols,
+						sess->pty_rows);
+					if (rc == LIBSSH2_ERROR_EAGAIN) {
+						ssh_setup_wait(sess,
+							libssh2_session_block_directions(
+								sess->session));
+						return;
+					}
+					if (rc == 0) {
+						DEBUG("Change pty size on %s@%s to %d x %d",
+							sess->user, sess->server_ip,
+							sess->pty_cols, sess->pty_rows);
+					} else {
+						DEBUG("Failed change pty size on %s@%s",
+							sess->user, sess->server_ip);
+					}
+				}
+				sess->channel_stage = 4;
+			}
+
+			if (sess->channel_stage == 4) {
+				rc = libssh2_channel_shell(sess->channel);
+				if (rc == LIBSSH2_ERROR_EAGAIN) {
+					ssh_setup_wait(sess,
+						libssh2_session_block_directions(
+							sess->session));
+					return;
+				}
+				if (rc) {
+					rc = libssh2_session_last_error(sess->session,
+						&err, NULL, 0);
+					DEBUG("Unable to request shell on %s@%s - %d: %s",
+						sess->user, sess->server_ip, rc,
+						err ? err : "(null)");
+					ssh_setup_fail(sess, "shell failed");
+					return;
+				}
+				DEBUG("Successfully requested shell on %s@%s",
+					sess->user, sess->server_ip);
+				DEBUG("Up ssh channel successful %s@%s:%d",
+					sess->user, sess->server_ip, sess->port);
+
+				sess->ssh_state = SSH_STATE_WORK;
+				if (sess->setup_timeout_ev)
+					evtimer_del(sess->setup_timeout_ev);
+				if (sess->ssh_read_ev)
+					event_del(sess->ssh_read_ev);
+				if (sess->ssh_write_ev)
+					event_del(sess->ssh_write_ev);
+				record_open(sess);
+				if (sess->ssh_read_ev)
+					event_add(sess->ssh_read_ev, NULL);
+				ssh_flush_write(sess);
+				return;
+			}
+			break;
+		}
+
+		default:
+			return;
 		}
 	}
-
-	libssh2_channel_set_blocking(sess->channel, 0);
-
-	DEBUG("Up ssh channel successful %s@%s:%d", sess->user, sess->server_ip, sess->port);
-	sess->ssh_state = SSH_STATE_WORK;
-
-	return 0;
-} // up_ssh_channel()
+}
 
 
 /* Backpressure limit for WebSocket output and max bytes read per event tick */
@@ -643,6 +801,11 @@ proxy_session_shutdown_ssh(struct proxy_session *sess)
 		event_free(sess->retry_ev);
 		sess->retry_ev = NULL;
 	}
+	if (sess->setup_timeout_ev) {
+		event_del(sess->setup_timeout_ev);
+		event_free(sess->setup_timeout_ev);
+		sess->setup_timeout_ev = NULL;
+	}
 	if (sess->ssh_out) {
 		evbuffer_free(sess->ssh_out);
 		sess->ssh_out = NULL;
@@ -745,8 +908,12 @@ static void
 ssh_write_cb(evutil_socket_t fd, short what, void *arg)
 {
 	struct proxy_session *self = arg;
-	if (self->ssh_state != SSH_STATE_WORK)
+	(void)fd;
+	(void)what;
+	if (self->ssh_state != SSH_STATE_WORK) {
+		ssh_setup_step(self);
 		return;
+	}
 	ssh_flush_write(self);
 }
 
@@ -771,8 +938,14 @@ ssh_read_cb(evutil_socket_t fd, short what, void *arg)
 	struct proxy_session *self = arg;
 	char buf[1024 * 32];
 	size_t total = 0;
+	(void)fd;
+	(void)what;
 
-	if (self->ssh_state != SSH_STATE_WORK || !self->channel)
+	if (self->ssh_state != SSH_STATE_WORK) {
+		ssh_setup_step(self);
+		return;
+	}
+	if (!self->channel)
 		return;
 	if (self->websocket_state != WS_STATE_WORK || !self->evws)
 		return;
@@ -988,24 +1161,16 @@ static void web_proxy_cb(struct evhttp_request *req, void *arg)
 		DEBUG("Can't remove file %s - %s", info_path, strerror(errno));
 	};
 
-	if (0 != up_ssh_session(ps)) {
-		DEBUG("Failed to create ssh session");
-		goto err;
-	}
-
-	if (0 != up_ssh_channel(ps)) {
-		DEBUG("Failed to create ssh channel");
-		goto err;
-	}
-
-	// Arm event-driven SSH I/O in the same event loop as WebSocket
+	// Allocate event objects before WebSocket consumes req
 	ps->ssh_out = evbuffer_new();
-	ps->ssh_read_ev = event_new(base, ps->sock, EV_READ | EV_PERSIST,
+	ps->ssh_read_ev = event_new(base, -1, EV_READ | EV_PERSIST,
 		ssh_read_cb, ps);
-	ps->ssh_write_ev = event_new(base, ps->sock, EV_WRITE | EV_PERSIST,
+	ps->ssh_write_ev = event_new(base, -1, EV_WRITE | EV_PERSIST,
 		ssh_write_cb, ps);
 	ps->retry_ev = evtimer_new(base, retry_read_cb, ps);
-	if (!ps->ssh_out || !ps->ssh_read_ev || !ps->ssh_write_ev || !ps->retry_ev) {
+	ps->setup_timeout_ev = evtimer_new(base, ssh_setup_timeout_cb, ps);
+	if (!ps->ssh_out || !ps->ssh_read_ev || !ps->ssh_write_ev ||
+	    !ps->retry_ev || !ps->setup_timeout_ev) {
 		DEBUG("Can't allocate libevent objects for ssh session");
 		goto err;
 	}
@@ -1028,9 +1193,7 @@ static void web_proxy_cb(struct evhttp_request *req, void *arg)
 	evws_connection_set_closecb(ps->evws, websocket_close_cb, ps);
 	ps->websocket_state = WS_STATE_WORK;
 
-	// Open session record now that client address and WebSocket are ready
-	record_open(ps);
-	event_add(ps->ssh_read_ev, NULL);
+	ssh_setup_start(ps);
 
 	goto exit;
 err_ws:
@@ -1114,6 +1277,10 @@ web_status_cb(struct evhttp_request *req, void *arg)
 		evbuffer_add_printf(evb, " SSH_");
 		switch (w->ssh_state) {
 			case SSH_STATE_UNKNOWN: evbuffer_add_printf(evb, "UNKNOWN"); break;
+			case SSH_STATE_CONNECTING: evbuffer_add_printf(evb, "CONNECTING"); break;
+			case SSH_STATE_HANDSHAKE: evbuffer_add_printf(evb, "HANDSHAKE"); break;
+			case SSH_STATE_AUTH: evbuffer_add_printf(evb, "AUTH"); break;
+			case SSH_STATE_CHANNEL: evbuffer_add_printf(evb, "CHANNEL"); break;
 			case SSH_STATE_WORK: evbuffer_add_printf(evb, "OK"); break;
 			case SSH_STATE_CLOSED: evbuffer_add_printf(evb, "CLOSED"); break;
 		}
