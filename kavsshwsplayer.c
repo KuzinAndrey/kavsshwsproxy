@@ -18,8 +18,8 @@ History:
 
 #define PROJECT_NAME "kavsshwsproxy"
 #define PROJECT_SUBNAME "kavsshwsplayer"
-#define PROJECT_VERSION "0.2"
-#define PROJECT_DATE "2024-05-17"
+#define PROJECT_VERSION "0.3"
+#define PROJECT_DATE "2026-12-31"
 #define PROJECT_GIT "https://github.com/KuzinAndrey"
 #define REC_HEADER_SIGN "SSH_SESSION_RECORD"
 #define RECORD_UUID_FORMAT "%s/%08lx-%04lx-%04lx-%04lx-%012lx.%s"

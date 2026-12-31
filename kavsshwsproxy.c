@@ -21,8 +21,8 @@ History:
 */
 
 #define PROJECT_NAME "kavsshwsproxy"
-#define PROJECT_VERSION "0.3"
-#define PROJECT_DATE "2024-05-12"
+#define PROJECT_VERSION "0.4"
+#define PROJECT_DATE "2026-12-31"
 #define PROJECT_GIT "https://github.com/KuzinAndrey"
 #define REC_HEADER_SIGN "SSH_SESSION_RECORD"
 
