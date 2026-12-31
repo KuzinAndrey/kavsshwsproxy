@@ -9,7 +9,7 @@ License: MIT
 Dependency:
     libevent - Event notification library (with WebSocket support !!!)
     zlib - general compession library 1.2.11
-
+///////////////////////////////////////////////////////
 History:
     2024-05-11 - Initial version
     2024-05-17 - Add /skip for skip long delays
@@ -22,6 +22,8 @@ History:
 #define PROJECT_DATE "2024-05-17"
 #define PROJECT_GIT "https://github.com/KuzinAndrey"
 #define REC_HEADER_SIGN "SSH_SESSION_RECORD"
+#define RECORD_UUID_FORMAT "%s/%08lx-%04lx-%04lx-%04lx-%012lx.%s"
+#define PLAYER_MAX_CHUNK (1024 * 32)
 
 #include <event2/buffer.h>
 #include <event2/bufferevent.h>
@@ -32,6 +34,7 @@ History:
 #include <event2/bufferevent_ssl.h>
 #include <event2/thread.h>
 
+#include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
@@ -45,9 +48,7 @@ History:
 #include <netinet/in.h>
 #include <unistd.h>
 
-#include <pthread.h>
 #include <json-c/json.h>
-
 #include <zlib.h>
 
 #define OPENSSL_NO_DEPRECATED_3_0
@@ -62,8 +63,6 @@ History:
 	name, __FILE__, __LINE__); \
 	ERR_print_errors_fp(stderr); \
 	exit(EXIT_FAILURE); }
-
-#define RECORD_UUID_FORMAT "%s/%08lx-%04lx-%04lx-%04lx-%012lx.%s"
 
 // Libevent global objects
 struct event_base *base;
@@ -82,11 +81,6 @@ char *opt_cert_full_chain = "fullchain.pem";
 char *opt_cert_primary = "prikey.pem";
 
 struct proxy_player {
-	pthread_t th;
-	pthread_mutex_t mutex;
-	struct proxy_player *next;
-	struct proxy_player *prev;
-
 	// Record
 	unsigned long uuid[5];
 	char *encrypt_pass;
@@ -98,23 +92,32 @@ struct proxy_player {
 	int pty_rows;
 
 	struct timeval start_time;
-	struct timeval position;
-	struct timeval end_time;
+	double d_start;
+	double d_prev;
 
 	int play_mode; // 0 - stop, 1 - play
-	int play_speed; // 0 - rewind, 1 - normal, N - speed_up
 	int skip_mode;
 
 	int websocket_state; // 0 - new, 1 - ok, 2 - closed
 	struct evws_connection *evws;
 	char name[INET6_ADDRSTRLEN];
-
 	FILE *hist;
+
+	struct event *play_ev;
+	int timer_pending;
+	int info_sent;
+	int eof;
+	int has_entry;
+	struct timeval cur_tv;
+	char cur_tag[4];
+	unsigned char *cur_data;
+	size_t cur_len;
 };
 
-static pthread_mutex_t proxy_player_list_mutex = PTHREAD_MUTEX_INITIALIZER;
-static struct proxy_player *proxy_player_list = NULL;
 int terminate = 0;
+
+static void player_free(struct proxy_player *self);
+static void player_schedule_next(struct proxy_player *self);
 
 // Call back for incoming websocket command
 static void
@@ -122,26 +125,50 @@ websocket_msg_cb(struct evws_connection *evws, int type, const unsigned char *da
 	size_t len, void *arg)
 {
 	struct proxy_player *self = arg;
-//	struct timeval curtime = {0};
-
-	char buf[4096];
 	const char *msg = (const char *)data;
 
-	snprintf(buf, sizeof(buf), "%.*s", (int)len, msg);
-	DEBUG("WS: %s",buf);
+	(void)type;
+	DEBUG("WS: %.*s", (int)len, msg);
 
-	if (len == 5 && memcmp(buf, "/stop", 5) == 0) {
+	if (len == 5 && memcmp(msg, "/stop", 5) == 0) {
 		DEBUG("'%s' want to quit", self->name);
 		evws_close(evws, WS_CR_NORMAL);
-	} else if (len == 6 && strncmp(msg, "/pause", 6) == 0) {
+	} else if (len == 6 && memcmp(msg, "/pause", 6) == 0) {
 		DEBUG("'%s' want to pause", self->name);
 		self->play_mode = 0;
-	} else if (len == 5 && strncmp(msg, "/play", 5) == 0) {
+		if (self->timer_pending && self->play_ev) {
+			evtimer_del(self->play_ev);
+			self->timer_pending = 0;
+		}
+	} else if (len == 5 && memcmp(msg, "/play", 5) == 0) {
 		DEBUG("'%s' want to play", self->name);
-		self->play_mode = 1;
-	} else if (len == 5 && strncmp(msg, "/skip", 5) == 0) {
+		if (!self->play_mode) {
+			self->play_mode = 1;
+			if (!self->timer_pending) {
+				if (!self->info_sent && self->play_ev) {
+					struct timeval zero = { 0, 0 };
+					evtimer_add(self->play_ev, &zero);
+					self->timer_pending = 1;
+				} else {
+					player_schedule_next(self);
+				}
+			}
+		}
+	} else if (len == 5 && memcmp(msg, "/skip", 5) == 0) {
 		DEBUG("'%s' want to skip", self->name);
-		self->skip_mode = 1;
+		if (self->timer_pending && self->play_ev && self->play_mode) {
+			// Skip current delay and process the pending entry right now
+			evtimer_del(self->play_ev);
+			self->timer_pending = 0;
+			self->skip_mode = 0;
+			if (self->play_ev) {
+				struct timeval zero = { 0, 0 };
+				evtimer_add(self->play_ev, &zero);
+				self->timer_pending = 1;
+			}
+		} else {
+			self->skip_mode = 1;
+		}
 	}
 } // websocket_msg_cb()
 
@@ -149,10 +176,11 @@ static void
 websocket_close_cb(struct evws_connection *evws, void *arg)
 {
 	struct proxy_player *self = arg;
-	pthread_mutex_lock(&self->mutex);
-		DEBUG("WebSocket player '%s' disconnected", self->name);
-		self->websocket_state = 2; // closed
-	pthread_mutex_unlock(&self->mutex);
+	(void)evws;
+	DEBUG("WebSocket player '%s' disconnected", self->name);
+	self->websocket_state = 2; // closed
+	self->evws = NULL;
+	player_free(self);
 } // websocket_close_cb()
 
 static const char *
@@ -180,9 +208,9 @@ addr2str(struct sockaddr *sa, char *addr, size_t len)
 		evutil_inet_ntop(AF_INET6, &s->sin6_addr, addr, len);
 		nice = nice_addr(addr);
 		if (nice != addr) {
-			size_t len = strlen(addr) - (nice - addr);
-			memmove(addr, nice, len);
-			addr[len] = 0;
+			size_t l = strlen(addr) - (nice - addr);
+			memmove(addr, nice, l);
+			addr[l] = 0;
 		}
 	}
 	adlen = strlen(addr);
@@ -239,288 +267,262 @@ static struct bufferevent *bevcb(struct event_base *base, void *arg) {
 } // bevcb()
 
 
-void clean_proxy_player(struct proxy_player *sess) {
-	if (!sess) return;
-	if (sess->encrypt_pass) { free(sess->encrypt_pass); sess->encrypt_pass = NULL; }
-	if (sess->user) { free(sess->user); sess->user = NULL; }
-	if (sess->server_ip) { free(sess->server_ip); sess->server_ip = NULL; }
-	if (sess->hist) { fclose(sess->hist); sess->hist = NULL; }
-} // clean_proxy_player()
+static void
+player_free(struct proxy_player *self)
+{
+	if (!self)
+		return;
+	if (self->play_ev) {
+		event_del(self->play_ev);
+		event_free(self->play_ev);
+		self->play_ev = NULL;
+	}
+	if (self->cur_data) {
+		free(self->cur_data);
+		self->cur_data = NULL;
+	}
+	if (self->hist) {
+		fclose(self->hist);
+		self->hist = NULL;
+	}
+	if (self->encrypt_pass) { free(self->encrypt_pass); self->encrypt_pass = NULL; }
+	if (self->user) { free(self->user); self->user = NULL; }
+	if (self->server_ip) { free(self->server_ip); self->server_ip = NULL; }
+	free(self);
+} // player_free()
 
-ssize_t read_string(FILE *f, char *buf, size_t size) {
+static ssize_t read_string(FILE *f, char *buf, size_t size) {
 	size_t r = 0;
 	if (!f || !buf || !size) return -1;
 	size -= 1; // preserve space of '\0' for string
 	while (r < size) {
-		buf[r] = fgetc(f);
-		if (buf[r] == EOF || buf[r] == 0) break;
-		r++;
+		int c = fgetc(f);
+		if (c == EOF || c == 0) break;
+		buf[r++] = (char)c;
 	}
 	buf[r] = 0;
-	return r;
+	return (ssize_t)r;
 }
 
-void *websocket_proxy_player_thread(void *data) {
-	struct proxy_player *self = data;
-	char buf[1024 * 32];
-	char buf64[(sizeof(buf) * 8) / 6 + 10];
-	char sbuf[10];
-	unsigned long ruuid[5];
-	ssize_t len = 0;
-	size_t s;
-	struct json_object *js = NULL;
-	struct json_object *js_time = NULL;
-	struct json_object *js_data = NULL;
-	struct timeval tv;
-	struct timespec req, rem;
-
-	double d_start = 0.0;
-	double d_prev = 0.0;
-	double d_now = 0.0;
-	double d_dt = 0.0;
-
-	double real_start = 0.0;
-	double real_prev = 0.0;
-	double real_now = 0.0;
-	double real_dt = 0.0;
-
-	double dt = 0.0;
-
-	// Add to list
-	pthread_mutex_lock(&proxy_player_list_mutex);
-		self->next = proxy_player_list;
-		if (proxy_player_list) proxy_player_list->prev = self;
-		proxy_player_list = self;
-	pthread_mutex_unlock(&proxy_player_list_mutex);
-
-	snprintf(buf, sizeof(buf), RECORD_UUID_FORMAT,
-		opt_records_dir, self->uuid[0], self->uuid[1], self->uuid[2],
-		self->uuid[3], self->uuid[4], opt_records_suffix);
-
-	js = json_object_new_object();
-	if (!js) goto exit_thread;
-	js_time = json_object_new_double(0.0);
-	if (!js_time) {
-		json_object_put(js);
-		goto exit_thread;
-	}
-	js_data = json_object_new_string("");
-	if (!js_data) {
-		json_object_put(js);
-		json_object_put(js_time);
-		goto exit_thread;
-	}
-
-
-	json_object_object_add(js, "time", js_time);
-	json_object_object_add(js, "data", js_data);
-
-	gzFile gz = gzopen(buf,"r");
-	if (!gz) goto exit_thread;
-
-	self->hist = tmpfile();
-	if (!self->hist) {
-		gzclose(gz);
-		goto exit_thread;
-	}
-
-	while (!gzeof(gz)) {
-		int rlen = gzread(gz, buf, sizeof(buf));
-		if (rlen > 0) {
-			if (rlen != fwrite(buf, 1, rlen, self->hist)) {
-				DEBUG("Error write ungzipped history");
-				gzclose(gz);
-				goto exit_thread;
-			}
-		}
-	}
-	gzclose(gz);
-
-	fseek(self->hist, 0, SEEK_SET);
-
-	len = read_string(self->hist, buf, sizeof(buf));
-	if (len > 0) {
-		//DEBUG("read[%ld] = %s", len, buf);
-		if (strcmp(buf, REC_HEADER_SIGN) != 0) goto exit_thread;
-
-		len = read_string(self->hist, buf, sizeof(buf));
-		// PROJECT_NAME
-		// DEBUG("project: %s", buf);
-		if (strcmp(buf, PROJECT_NAME) != 0) goto exit_thread;
-
-		len = read_string(self->hist, buf, sizeof(buf));
-		// PROJECT_VERSION
-		// DEBUG("version: %s", buf);
-
-		len = read_string(self->hist, buf, sizeof(buf));
-		self->server_ip = strdup(buf);
-
-		len = fread(&self->port, 1, sizeof(self->port), self->hist);
-		// DEBUG("server ip: %s:%d", buf, self->port);
-
-		len = read_string(self->hist, buf, sizeof(buf));
-		// websession self->name
-		// DEBUG("websession: %s", buf);
-
-		len = read_string(self->hist, buf, sizeof(buf));
-		self->user = strdup(buf);
-		// DEBUG("user name: %s", buf);
-
-		len = fread(ruuid, 1, sizeof(ruuid), self->hist);
-		if (len != sizeof(ruuid)) goto exit_thread;
-
-		len = fread(&self->pty_cols, 1, sizeof(self->pty_cols), self->hist);
-		if (len != sizeof(self->pty_cols)) goto exit_thread;
-		len = fread(&self->pty_rows, 1, sizeof(self->pty_rows), self->hist);
-		if (len != sizeof(self->pty_rows)) goto exit_thread;
-
-		len = fread(&s, 1, sizeof(size_t), self->hist);
-		if (len != sizeof(size_t) || s != sizeof(struct timeval)) goto exit_thread;
-
-		len = fread(&self->start_time, 1, sizeof(struct timeval), self->hist);
-		if (len != sizeof(struct timeval)) goto exit_thread;
-		DEBUG("time_start: %ld", self->start_time.tv_sec);
-
-		d_start = self->start_time.tv_sec + self->start_time.tv_usec / 1000000.0;
-		d_prev = d_start;
-
-		gettimeofday(&tv, NULL);
-		real_start =  tv.tv_sec + tv.tv_usec / 1000000.0;
-		real_prev = real_start;
-	} else goto exit_thread;
-
-	while (0 == self->websocket_state) {};
-
-	// send recond info in first packet
+static void
+player_send_info(struct proxy_player *self)
+{
+	char buf[128];
 	struct json_object *info = json_object_new_object();
-	if (info) {
-		json_object_object_add(info,"info", json_object_new_boolean(1));
-		snprintf(buf, sizeof(buf), "%08lx-%04lx-%04lx-%04lx-%012lx",
-			self->uuid[0], self->uuid[1], self->uuid[2], self->uuid[3], self->uuid[4]);
-		json_object_object_add(info,"uuid", json_object_new_string(buf));
-		json_object_object_add(info,"server_ip", json_object_new_string(self->server_ip));
-		json_object_object_add(info,"server_port", json_object_new_int(self->port));
-		json_object_object_add(info,"user", json_object_new_string(self->user));
-		json_object_object_add(info,"cols", json_object_new_int(self->pty_cols));
-		json_object_object_add(info,"rows", json_object_new_int(self->pty_rows));
-		evws_send_text(self->evws,json_object_to_json_string_ext(info, 0));
-		json_object_put(info);
+	if (!info)
+		return;
+
+	json_object_object_add(info, "info", json_object_new_boolean(1));
+	snprintf(buf, sizeof(buf), "%08lx-%04lx-%04lx-%04lx-%012lx",
+		self->uuid[0], self->uuid[1], self->uuid[2], self->uuid[3], self->uuid[4]);
+	json_object_object_add(info, "uuid", json_object_new_string(buf));
+	json_object_object_add(info, "server_ip", json_object_new_string(self->server_ip));
+	json_object_object_add(info, "server_port", json_object_new_int(self->port));
+	json_object_object_add(info, "user", json_object_new_string(self->user));
+	json_object_object_add(info, "cols", json_object_new_int(self->pty_cols));
+	json_object_object_add(info, "rows", json_object_new_int(self->pty_rows));
+	if (self->evws && self->websocket_state == 1)
+		evws_send_text(self->evws, json_object_to_json_string_ext(info, 0));
+	json_object_put(info);
+}
+
+static int
+player_read_entry(struct proxy_player *self)
+{
+	struct timeval tv;
+	char tag[3];
+	size_t s;
+
+	if (self->eof)
+		return 0;
+	if (fread(&tv, 1, sizeof(tv), self->hist) != sizeof(tv)) {
+		self->eof = 1;
+		return 0;
+	}
+	if (fread(tag, 1, 3, self->hist) != 3) {
+		self->eof = 1;
+		return 0;
+	}
+	if (fread(&s, 1, sizeof(s), self->hist) != sizeof(s) || s > PLAYER_MAX_CHUNK) {
+		DEBUG("Corrupted record entry size %zu", s);
+		self->eof = 1;
+		return 0;
+	}
+	if (self->cur_data) {
+		free(self->cur_data);
+		self->cur_data = NULL;
+	}
+	if (s > 0) {
+		self->cur_data = malloc(s);
+		if (!self->cur_data || fread(self->cur_data, 1, s, self->hist) != s) {
+			DEBUG("Corrupted record entry data");
+			if (self->cur_data) {
+				free(self->cur_data);
+				self->cur_data = NULL;
+			}
+			self->eof = 1;
+			return 0;
+		}
+	}
+	self->cur_tv = tv;
+	memcpy(self->cur_tag, tag, 3);
+	self->cur_tag[3] = 0;
+	self->cur_len = s;
+	self->has_entry = 1;
+	return 1;
+}
+
+static void
+player_close(struct proxy_player *self)
+{
+	if (self->websocket_state == 1 && self->evws) {
+		evws_close(self->evws, WS_CR_NORMAL);
+	}
+}
+
+static void
+player_send_current(struct proxy_player *self)
+{
+	if (!self->has_entry) {
+		if (!player_read_entry(self)) {
+			player_close(self);
+			return;
+		}
 	}
 
-	self->play_mode = 1;
-
-	while (1 == self->websocket_state) {
-		while (self->play_mode == 0) {
-			sleep(1);
-			continue;
-		}
-
-		len = fread(&tv, 1, sizeof(struct timeval), self->hist);
-		len = fread(sbuf, 1, 3, self->hist);
-		d_now = tv.tv_sec + tv.tv_usec / 1000000.0;
-
-		len = fread(&s, 1, sizeof(size_t), self->hist);
-		if (len != sizeof(size_t)) goto exit_thread;
-
-		if (s > sizeof(buf)) {
-			DEBUG("bigger size %ld", s);
-			goto exit_thread;
-		}
-		len = fread(buf, 1, s, self->hist);
-		if (len != s) goto exit_thread;
-
-		base64_encode(buf, len, buf64, sizeof(buf64));
-
-		gettimeofday(&tv, NULL);
-		real_now =  tv.tv_sec + tv.tv_usec / 1000000.0;
-
-		d_dt = d_now - d_prev;
-		real_dt = real_now - real_prev;
-
-		dt = d_dt - real_dt;
-		if (dt > 0.0) {
-			if (dt > 5) { // activate skip mode on frontend if delay bigger than 5 sec
-				char skip[100];
-				snprintf(skip,sizeof(skip),"{\"skip\":%.2f}",dt);
-				evws_send_text(self->evws,skip);
+	if (self->websocket_state == 1 && self->evws &&
+	    strcmp(self->cur_tag, "<<") == 0 && self->cur_len > 0) {
+		char *buf64 = malloc(((self->cur_len + 2) / 3) * 4 + 4);
+		struct json_object *js;
+		if (buf64) {
+			double d_now = self->cur_tv.tv_sec + self->cur_tv.tv_usec / 1000000.0;
+			base64_encode(self->cur_data, self->cur_len, buf64,
+				((self->cur_len + 2) / 3) * 4 + 4);
+			js = json_object_new_object();
+			if (js) {
+				json_object_object_add(js, "time",
+					json_object_new_double(d_now - self->d_start));
+				json_object_object_add(js, "data",
+					json_object_new_string(buf64));
+				evws_send_text(self->evws, json_object_to_json_string_ext(js,
+					JSON_C_TO_STRING_NOSLASHESCAPE | JSON_C_TO_STRING_PLAIN));
+				json_object_put(js);
 			}
-			while (dt > 1) {
-				if (self->skip_mode) {
-					self->skip_mode = 0;
-					dt = dt - (dt / 1);
-					break;
-				}
-				sleep(1);
-				dt -= 1.0f;
-			}
-			req.tv_sec = dt / 1;
-			req.tv_nsec = (dt - req.tv_sec * 1.0) * 1000000000.0;
-			if (-1 == nanosleep(&req, &rem)) goto exit_thread;
+			free(buf64);
 		}
+	}
 
-		d_prev = d_now;
-		real_prev = real_now;
+	self->has_entry = 0;
+	player_schedule_next(self);
+}
 
-		if (strcmp(sbuf,"<<") == 0 && s > 0) {
-			pthread_mutex_lock(&self->mutex);
-			if (self->websocket_state == 1) {
-				json_object_set_double(js_time, d_now - d_start);
-				json_object_set_string(js_data, buf64);
-				evws_send_text(self->evws,
-					json_object_to_json_string_ext(js,
-						JSON_C_TO_STRING_NOSLASHESCAPE
-						| JSON_C_TO_STRING_PLAIN)
-				);
-			}
-			pthread_mutex_unlock(&self->mutex);
+static void
+player_tick(struct proxy_player *self)
+{
+	if (self->websocket_state != 1 || !self->evws)
+		return;
+
+	if (!self->info_sent) {
+		player_send_info(self);
+		self->info_sent = 1;
+		if (self->play_mode)
+			player_schedule_next(self);
+		return;
+	}
+	if (!self->play_mode)
+		return;
+
+	if (!self->has_entry) {
+		if (!player_read_entry(self)) {
+			player_close(self);
+			return;
 		}
-	} // while
+	}
+	player_send_current(self);
+}
 
-exit_thread:
-	if (self->websocket_state == 1) {
-		evws_close(self->evws, WS_CR_NORMAL);
-		sleep(1);
-	};
+static void
+player_timer_cb(evutil_socket_t fd, short what, void *arg)
+{
+	struct proxy_player *self = arg;
+	(void)fd;
+	(void)what;
+	self->timer_pending = 0;
+	player_tick(self);
+}
 
-	// remove from list
-	pthread_mutex_lock(&proxy_player_list_mutex);
-	if (!self->prev)
-		proxy_player_list = self->next;
-	else
-		self->prev->next = self->next;
-	if (self->next) self->next->prev = self->prev;
-	pthread_mutex_unlock(&proxy_player_list_mutex);
+static void
+player_schedule_next(struct proxy_player *self)
+{
+	double d_now, dt;
+	time_t sec;
+	long usec;
+	struct timeval tv;
 
-	clean_proxy_player(self);
-	free(self);
+	if (self->websocket_state != 1 || !self->evws)
+		return;
+	if (!self->play_mode || self->timer_pending)
+		return;
 
-	if (js) json_object_put(js);
+	if (!self->has_entry) {
+		if (!player_read_entry(self)) {
+			player_close(self);
+			return;
+		}
+	}
 
-	DEBUG("Exit pthread");
+	d_now = self->cur_tv.tv_sec + self->cur_tv.tv_usec / 1000000.0;
+	dt = d_now - self->d_prev;
+	if (dt < 0.0)
+		dt = 0.0;
 
-	pthread_exit(NULL);
+	if (dt > 5.0) {
+		char skip[100];
+		snprintf(skip, sizeof(skip), "{\"skip\":%.2f}", dt);
+		evws_send_text(self->evws, skip);
+	}
+	if (self->skip_mode) {
+		self->skip_mode = 0;
+		dt = 0.0;
+	}
+	self->d_prev = d_now;
 
-} // websocket_proxy_player_thread()
-
+	sec = (time_t)dt;
+	usec = (long)((dt - (double)sec) * 1000000.0);
+	if (usec < 0) usec = 0;
+	if (usec >= 1000000) { sec++; usec = 0; }
+	tv.tv_sec = sec;
+	tv.tv_usec = usec;
+	if (self->play_ev) {
+		evtimer_add(self->play_ev, &tv);
+		self->timer_pending = 1;
+	}
+}
 
 static void web_play_cb(struct evhttp_request *req, void *arg)
 {
 	int http_err_code = HTTP_INTERNAL;
 	unsigned long uuid[5];
-	int rc;
-
-	// Don't log any full URI (it has password in plain text) !!!
-	// DEBUG("[%s]: %s", req->remote_host, req->uri);
-
-	const char *uri = evhttp_request_get_uri(req);
 	char *q_uuid = NULL;
 	char *q_pass = NULL;
-	char record_path[PATH_MAX];
-
+	char record_path[1024];
+	char buf[1024];
+	ssize_t len = 0;
+	size_t s;
+	unsigned long ruuid[5];
 	struct proxy_player *pp = NULL;
+	struct evhttp_connection *evcon;
+	struct bufferevent *http_bev;
 	evutil_socket_t fd;
 	struct sockaddr_storage addr;
-	socklen_t len;
+	socklen_t alen;
+	gzFile gz = NULL;
+
+	(void)arg;
+
+	const char *uri = evhttp_request_get_uri(req);
+	// Don't log any full URI (it has password in plain text) !!!
+	// DEBUG("[%s]: %s", req->remote_host, req->uri);
 
 	// Check GET variables
 	struct evkeyvalq get_vars;
@@ -532,7 +534,7 @@ static void web_play_cb(struct evhttp_request *req, void *arg)
 	evhttp_clear_headers(&get_vars);
 
 	if (!q_uuid || !q_pass) {
-		DEBUG("Not found user, pass in request from %s", req->remote_host);
+		DEBUG("Not found uuid, pass in request from %s", req->remote_host);
 		http_err_code = HTTP_BADREQUEST; goto err;
 	}
 
@@ -541,62 +543,142 @@ static void web_play_cb(struct evhttp_request *req, void *arg)
 		http_err_code = HTTP_BADREQUEST; goto err;
 	}
 
-	// Check SSH session files
-	snprintf(record_path, sizeof(record_path), RECORD_UUID_FORMAT,
-		opt_records_dir, uuid[0], uuid[1], uuid[2], uuid[3], uuid[4],
-		opt_records_suffix);
+	// Check record file
+	if (snprintf(record_path, sizeof(record_path), RECORD_UUID_FORMAT,
+			opt_records_dir, uuid[0], uuid[1], uuid[2], uuid[3], uuid[4],
+			opt_records_suffix) >= (int)sizeof(record_path)) {
+		DEBUG("Record path too long");
+		http_err_code = HTTP_NOTFOUND; goto err;
+	}
 	if (access(record_path, R_OK) != 0) {
 		DEBUG("Can't found file %s", record_path);
 		http_err_code = HTTP_NOTFOUND;
 		goto err;
 	}
 
-	// Prepare proxy session struct
+	// Prepare player
 	pp = calloc(1, sizeof(struct proxy_player));
 	if (!pp) {
 		DEBUG("Can't allocate memory for proxy_player");
 		goto err;
 	}
-
-	pthread_mutex_init(&pp->mutex, NULL);
 	pp->encrypt_pass = q_pass; q_pass = NULL;
 	memcpy(&pp->uuid, &uuid, sizeof(uuid));
 
-	// Start thread
-	rc = pthread_create(&pp->th, NULL, websocket_proxy_player_thread, (void *)pp);
-	if (rc != 0) {
-		DEBUG("Unable create pthread");
+	// Decompress record into temporary seekable file
+	gz = gzopen(record_path, "r");
+	if (!gz) {
+		DEBUG("Can't open record %s", record_path);
+		http_err_code = HTTP_NOTFOUND;
+		goto err;
+	}
+	pp->hist = tmpfile();
+	if (!pp->hist) {
+		DEBUG("Can't create tmpfile for record");
+		goto err;
+	}
+	while (!gzeof(gz)) {
+		int rlen = gzread(gz, buf, sizeof(buf));
+		if (rlen < 0) {
+			DEBUG("Error read gzipped history");
+			goto err;
+		}
+		if (rlen > 0) {
+			if ((size_t)rlen != fwrite(buf, 1, (size_t)rlen, pp->hist)) {
+				DEBUG("Error write ungzipped history");
+				goto err;
+			}
+		}
+	}
+	gzclose(gz); gz = NULL;
+	fseek(pp->hist, 0, SEEK_SET);
+
+	// Parse record header
+	len = read_string(pp->hist, buf, sizeof(buf));
+	if (len <= 0 || strcmp(buf, REC_HEADER_SIGN) != 0)
+		goto err;
+	len = read_string(pp->hist, buf, sizeof(buf));
+	if (strcmp(buf, PROJECT_NAME) != 0)
+		goto err;
+	len = read_string(pp->hist, buf, sizeof(buf)); // PROJECT_VERSION
+	if (len < 0)
+		goto err;
+	len = read_string(pp->hist, buf, sizeof(buf));
+	if (len < 0)
+		goto err;
+	pp->server_ip = strdup(buf);
+	if (fread(&pp->port, 1, sizeof(pp->port), pp->hist) != sizeof(pp->port))
+		goto err;
+	len = read_string(pp->hist, buf, sizeof(buf)); // websession name
+	if (len < 0)
+		goto err;
+	len = read_string(pp->hist, buf, sizeof(buf));
+	if (len < 0)
+		goto err;
+	pp->user = strdup(buf);
+	if (fread(ruuid, 1, sizeof(ruuid), pp->hist) != sizeof(ruuid))
+		goto err;
+	if (fread(&pp->pty_cols, 1, sizeof(pp->pty_cols), pp->hist) != sizeof(pp->pty_cols))
+		goto err;
+	if (fread(&pp->pty_rows, 1, sizeof(pp->pty_rows), pp->hist) != sizeof(pp->pty_rows))
+		goto err;
+	if (fread(&s, 1, sizeof(s), pp->hist) != sizeof(s) || s != sizeof(struct timeval))
+		goto err;
+	if (fread(&pp->start_time, 1, sizeof(struct timeval), pp->hist) != sizeof(struct timeval))
+		goto err;
+	DEBUG("time_start: %ld", (long)pp->start_time.tv_sec);
+
+	pp->d_start = pp->start_time.tv_sec + pp->start_time.tv_usec / 1000000.0;
+	pp->d_prev = pp->d_start;
+
+	// Client address
+	evcon = evhttp_request_get_connection(req);
+	if (evcon && (http_bev = evhttp_connection_get_bufferevent(evcon)) != NULL) {
+		fd = bufferevent_getfd(http_bev);
+		alen = sizeof(addr);
+		if (fd >= 0 && getpeername(fd, (struct sockaddr *)&addr, &alen) == 0) {
+			addr2str((struct sockaddr *)&addr, pp->name, sizeof(pp->name));
+		} else {
+			snprintf(pp->name, sizeof(pp->name), "unknown");
+		}
+	} else {
+		snprintf(pp->name, sizeof(pp->name), "unknown");
+	}
+
+	pp->play_ev = evtimer_new(base, player_timer_cb, pp);
+	if (!pp->play_ev) {
+		DEBUG("Can't allocate player timer");
 		goto err;
 	}
 
-	rc = pthread_detach(pp->th);
-	if (rc != 0) DEBUG("Can't detach pthread");
-
-	// Create WebSocket
+	// Create WebSocket (on success req is owned by evws)
 	pp->evws = evws_new_session(req, websocket_msg_cb, pp, 0);
 	if (!pp->evws) {
 		DEBUG("Failed to create websocket session");
-		goto err_pthread;
+		goto err_ws;
 	}
 
-	fd = bufferevent_getfd(evws_connection_get_bufferevent(pp->evws));
-
-	len = sizeof(addr);
-	getpeername(fd, (struct sockaddr *)&addr, &len);
-	addr2str((struct sockaddr *)&addr, pp->name, sizeof(pp->name));
-
 	evws_connection_set_closecb(pp->evws, websocket_close_cb, pp);
-
 	DEBUG("New client joined from [%s]", pp->name);
-	pp->websocket_state = 1; // on
+	pp->websocket_state = 1;
+	pp->play_mode = 1;
+	pp->timer_pending = 1;
+	{
+		struct timeval zero = { 0, 0 };
+		evtimer_add(pp->play_ev, &zero);
+	}
 
 	goto exit;
 
-err_pthread:
-	pp->websocket_state = 2; // close
-
+err_ws:
+	player_free(pp);
+	pp = NULL;
+	goto exit;
 err:
+	if (gz) { gzclose(gz); gz = NULL; }
 	evhttp_send_error(req, http_err_code, NULL);
+	player_free(pp);
+	pp = NULL;
 
 exit:
 	if (q_uuid) free(q_uuid);
@@ -609,6 +691,7 @@ web_root_cb(struct evhttp_request *req, void *arg)
 {
 	struct evbuffer *evb;
 
+	(void)arg;
 	evhttp_add_header(
 		evhttp_request_get_output_headers(req), "Content-Type", "text/plain");
 
@@ -629,18 +712,10 @@ err:
 } // web_root_cb()
 
 
-/*
-#ifndef EVENT__HAVE_STRSIGNAL
-static inline const char *
-strsignal(evutil_socket_t sig)
-{
-	return "Signal";
-}
-#endif
-*/
 static void
 signal_cb(evutil_socket_t fd, short event, void *arg)
 {
+	(void)event;
 	DEBUG("%s signal received", strsignal(fd));
 	event_base_loopbreak(arg);
 	terminate = 1;
@@ -688,12 +763,12 @@ main(int argc, char **argv)
 			break;
 	}; // switch
 
-	if (-1 == access(opt_cert_full_chain, F_OK)) {
+	if (opt_use_ssl && -1 == access(opt_cert_full_chain, F_OK)) {
 		fprintf(stderr, "ERROR: can't find file %s\n", opt_cert_full_chain);
 		return 1;
 	}
 
-	if (-1 == access(opt_cert_primary, F_OK)) {
+	if (opt_use_ssl && -1 == access(opt_cert_primary, F_OK)) {
 		fprintf(stderr, "ERROR: can't find file %s\n", opt_cert_primary);
 		return 1;
 	}
@@ -722,7 +797,7 @@ main(int argc, char **argv)
 	}
 
 	http_server = evhttp_new(base);
-		if (!http_server) {
+	if (!http_server) {
 		DEBUG("Can't create evhttp");
 		return 1;
 	}
