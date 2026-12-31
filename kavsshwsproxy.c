@@ -1110,9 +1110,14 @@ ssh_apply_resize(struct proxy_session *self)
 
 		self->resize_busy = 0;
 		if (rc == 0) {
+			int dims[2] = {
+				self->resize_busy_cols,
+				self->resize_busy_rows
+			};
 			DEBUG("Change pty size on %s@%s to %d x %d",
 				self->user, self->server_ip,
 				self->resize_busy_cols, self->resize_busy_rows);
+			record_write(self, "RZ", dims, sizeof(dims));
 		} else {
 			DEBUG("Failed change pty size on %s@%s to %d x %d - %d",
 				self->user, self->server_ip,
