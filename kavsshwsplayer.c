@@ -526,12 +526,15 @@ static void web_play_cb(struct evhttp_request *req, void *arg)
 
 	// Check GET variables
 	struct evkeyvalq get_vars;
+	int parsed_vars = 0;
 	if (uri && evhttp_parse_query(req->uri, &get_vars) == 0) {
 		const char *v;
+		parsed_vars = 1;
 		if ((v = evhttp_find_header(&get_vars, "uuid")) != NULL) q_uuid = strdup(v);
 		if ((v = evhttp_find_header(&get_vars, "pass")) != NULL) q_pass = strdup(v);
 	};
-	evhttp_clear_headers(&get_vars);
+	if (parsed_vars)
+		evhttp_clear_headers(&get_vars);
 
 	if (!q_uuid || !q_pass) {
 		DEBUG("Not found uuid, pass in request from %s", req->remote_host);
@@ -777,6 +780,9 @@ main(int argc, char **argv)
 		fprintf(stderr, "ERROR: listening port can't be zero or parse failure\n");
 		return 1;
 	}
+
+	// Ignore SIGPIPE: clients may disconnect while we send data
+	signal(SIGPIPE, SIG_IGN);
 
 	openlog(argv[0], LOG_PID, LOG_DAEMON);
 
