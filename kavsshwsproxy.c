@@ -56,6 +56,7 @@ History:
 #define OPENSSL_NO_DEPRECATED_3_0
 #include <openssl/ssl.h>
 #include <openssl/err.h>
+#include <openssl/evp.h>
 
 #ifndef LIBSSH2_HOSTKEY_HASH_SHA1_LEN
 #define LIBSSH2_HOSTKEY_HASH_SHA1_LEN 20
@@ -104,6 +105,7 @@ struct proxy_session {
 	char *user;
 	char *pubkey;
 	char *prikey;
+	char *hostkey_path;
 	char *keypass;
 	char *server_ip;
 	in_port_t port;
@@ -288,7 +290,17 @@ void clean_ssh_channel(struct proxy_session *sess) {
 static void
 ssh_cleanup_key_files(struct proxy_session *sess)
 {
-	if (!sess || sess->auth_keys_removed)
+	if (!sess)
+		return;
+
+	if (sess->hostkey_path) {
+		if (-1 == remove(sess->hostkey_path))
+			DEBUG("Can't remove file %s - %s", sess->hostkey_path, strerror(errno));
+		free(sess->hostkey_path);
+		sess->hostkey_path = NULL;
+	}
+
+	if (sess->auth_keys_removed)
 		return;
 
 	if (sess->pubkey) {
@@ -306,6 +318,121 @@ ssh_cleanup_key_files(struct proxy_session *sess)
 		sess->keypass = NULL;
 	}
 	sess->auth_keys_removed = 1;
+}
+
+static int
+ssh_b64_decode(const char *in, unsigned char **out, size_t *outlen)
+{
+	size_t len = strlen(in);
+	int n;
+	unsigned char *buf;
+
+	if (len == 0 || (len % 4) != 0)
+		return -1;
+	buf = malloc((len / 4) * 3);
+	if (!buf)
+		return -1;
+	n = EVP_DecodeBlock(buf, (const unsigned char *)in, (int)len);
+	if (n <= 0) {
+		free(buf);
+		return -1;
+	}
+	if (in[len - 1] == '=')
+		n--;
+	if (len >= 2 && in[len - 2] == '=')
+		n--;
+	if (n <= 0) {
+		free(buf);
+		return -1;
+	}
+	*out = buf;
+	*outlen = (size_t)n;
+	return 0;
+}
+
+static int
+ssh_is_keytype(const char *s)
+{
+	return strncmp(s, "ssh-", 4) == 0 ||
+		strncmp(s, "ecdsa-", 6) == 0 ||
+		strncmp(s, "sk-", 3) == 0;
+}
+
+static int
+ssh_verify_hostkey(struct proxy_session *sess)
+{
+	char line[16384];
+	const char *key;
+	size_t keylen = 0;
+	int keytype = 0;
+	int found = 0;
+	FILE *f;
+
+	if (!sess->hostkey_path)
+		return 0;
+
+	key = libssh2_session_hostkey(sess->session, &keylen, &keytype);
+	if (!key || keylen == 0) {
+		DEBUG("Can't get SSH host key for %s:%d", sess->server_ip, sess->port);
+		return -1;
+	}
+
+	f = fopen(sess->hostkey_path, "r");
+	if (!f) {
+		DEBUG("Can't open hostkey file %s - %s",
+			sess->hostkey_path, strerror(errno));
+		return -1;
+	}
+
+	while (fgets(line, sizeof(line), f)) {
+		char *p = line;
+		char *fields[4];
+		int nf = 0;
+		char *save = NULL;
+		char *tok;
+		const char *candidate;
+		unsigned char *decoded = NULL;
+		size_t decoded_len = 0;
+
+		while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')
+			p++;
+		if (*p == '\0' || *p == '#')
+			continue;
+
+		for (tok = strtok_r(p, " \t\r\n", &save);
+		     tok && nf < 4;
+		     tok = strtok_r(NULL, " \t\r\n", &save)) {
+			fields[nf++] = tok;
+		}
+
+		if (nf >= 2 && ssh_is_keytype(fields[0]))
+			candidate = fields[1];
+		else if (nf >= 3)
+			candidate = fields[2];
+		else
+			continue;
+
+		if (ssh_b64_decode(candidate, &decoded, &decoded_len) != 0)
+			continue;
+
+		if (decoded_len == keylen &&
+		    memcmp(decoded, key, keylen) == 0) {
+			found = 1;
+			free(decoded);
+			break;
+		}
+		free(decoded);
+	}
+	fclose(f);
+
+	if (!found) {
+		DEBUG("SSH host key verification failed for %s:%d (file %s)",
+			sess->server_ip, sess->port, sess->hostkey_path);
+		return -1;
+	}
+
+	DEBUG("SSH host key verified for %s:%d", sess->server_ip, sess->port);
+	return 0;
 }
 
 static void
@@ -496,6 +623,10 @@ ssh_setup_step(struct proxy_session *sess)
 			}
 			DEBUG("SSH handshake successful with %s:%d",
 				sess->server_ip, sess->port);
+			if (ssh_verify_hostkey(sess) != 0) {
+				ssh_setup_fail(sess, "host key verification failed");
+				return;
+			}
 			sess->ssh_state = SSH_STATE_AUTH;
 			sess->auth_stage = 0;
 			break;
@@ -882,6 +1013,7 @@ proxy_session_free(struct proxy_session *sess)
 	if (sess->user) { free(sess->user); sess->user = NULL; }
 	if (sess->pubkey) { free(sess->pubkey); sess->pubkey = NULL; }
 	if (sess->prikey) { free(sess->prikey); sess->prikey = NULL; }
+	if (sess->hostkey_path) { free(sess->hostkey_path); sess->hostkey_path = NULL; }
 	if (sess->keypass) { free(sess->keypass); sess->keypass = NULL; }
 	if (sess->server_ip) { free(sess->server_ip); sess->server_ip = NULL; }
 	pthread_mutex_destroy(&sess->mutex);
@@ -1054,7 +1186,10 @@ static void web_proxy_cb(struct evhttp_request *req, void *arg)
 	char info_path[1024];
 	char prikey_path[1024];
 	char pubkey_path[1024];
+	char hostkey_path[1024];
 	char buf[256];
+	int have_hostkey = 0;
+	struct stat st;
 	struct evhttp_connection *evcon;
 	struct bufferevent *http_bev;
 
@@ -1130,6 +1265,14 @@ static void web_proxy_cb(struct evhttp_request *req, void *arg)
 		goto err;
 	}
 
+	// Optional host key file (ssh-keyscan output); absent means no check
+	if (make_uuid_path(hostkey_path, sizeof(hostkey_path), opt_tmp_dir, uuid, "hostkey") != 0) {
+		http_err_code = HTTP_NOTFOUND;
+		goto err;
+	}
+	if (stat(hostkey_path, &st) == 0)
+		have_hostkey = 1;
+
 	f = fopen(info_path,"r");
 	if (!f) {
 		DEBUG("Can't open file %s",info_path);
@@ -1169,6 +1312,8 @@ static void web_proxy_cb(struct evhttp_request *req, void *arg)
 	ps->server_ip = strdup(buf);
 	ps->pubkey = strdup(pubkey_path);
 	ps->prikey = strdup(prikey_path);
+	if (have_hostkey)
+		ps->hostkey_path = strdup(hostkey_path);
 	memcpy(&ps->uuid, &uuid, sizeof(uuid));
 	ps->pty_cols = (q_cols > 0) ? q_cols : LIBSSH2_TERM_WIDTH;
 	ps->pty_rows = (q_rows > 0) ? q_rows : LIBSSH2_TERM_HEIGHT;

@@ -98,6 +98,12 @@ iHDp9SeuIPe4qMDqslDe5E1O6qSSS6Va0uaJruwqAiHxocKQCwBjQMfdBdK553BQ
 $ cat /tmp/51d82f41-7700-4994-ad34-fd58c7372d16.pub
 ssh-rsa AAAAB3NzaC1yc2EAAAADAQAB......ZabTZ41reM= alex@localhost
 ```
+Optionally you can create `<uuid>.hostkey` in the same temp directory with
+`ssh-keyscan` output for the target host. If this file exists, `kavsshwsproxy`
+verifies the SSH server host key before public key authentication and rejects
+the session on mismatch. If the file is absent, host key verification is
+skipped for backward compatibility.
+
 After that you can create WebSocket to address:
 ```
 wss://[proxy_ip]:6970/proxy?uuid=51d82f41-7700-4994-ad34-fd58c7372d16&user=alex&pass=superpass
