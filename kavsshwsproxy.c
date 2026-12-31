@@ -127,6 +127,10 @@ struct proxy_session {
 	int channel_stage;
 	int pty_term_index;
 	int auth_keys_removed;
+	int resize_pending;
+	int resize_busy;
+	int resize_busy_cols;
+	int resize_busy_rows;
 
 	struct evws_connection *evws;
 	char name[INET6_ADDRSTRLEN];
@@ -171,6 +175,7 @@ static void ssh_setup_step(struct proxy_session *self);
 static void ssh_read_cb(evutil_socket_t fd, short what, void *arg);
 static void ssh_write_cb(evutil_socket_t fd, short what, void *arg);
 static void ssh_keepalive_cb(evutil_socket_t fd, short what, void *arg);
+static void ssh_apply_resize(struct proxy_session *self);
 
 // Call back for incoming websocket data write to ssh channel
 static void
@@ -178,6 +183,26 @@ websocket_msg_cb(struct evws_connection *evws, int type, const unsigned char *da
 	size_t len, void *arg)
 {
 	struct proxy_session *self = arg;
+
+	if (type == WS_BINARY_FRAME) {
+		// Binary client frames are control messages, e.g. "RESIZE 120 40"
+		char cmd[64];
+		int cols = 0, rows = 0;
+		size_t n = len < sizeof(cmd) - 1 ? len : sizeof(cmd) - 1;
+		memcpy(cmd, data, n);
+		cmd[n] = 0;
+		if (sscanf(cmd, "RESIZE %d %d", &cols, &rows) == 2 &&
+		    cols > 0 && rows > 0 && cols <= 1000 && rows <= 1000) {
+			self->pty_cols = cols;
+			self->pty_rows = rows;
+			self->resize_pending = 1;
+			if (self->ssh_state == SSH_STATE_WORK && self->channel)
+				ssh_apply_resize(self);
+		} else {
+			DEBUG("Unknown binary control message from %s", self->name);
+		}
+		return;
+	}
 
 	if (self->ssh_state == SSH_STATE_CLOSED) {
 		DEBUG("SSH is closed, close websocket %s too", self->name);
@@ -824,6 +849,8 @@ ssh_setup_step(struct proxy_session *sess)
 				if (sess->ssh_read_ev)
 					event_add(sess->ssh_read_ev, NULL);
 				ssh_flush_write(sess);
+				if (sess->resize_pending)
+					ssh_apply_resize(sess);
 				return;
 			}
 			break;
@@ -1047,6 +1074,61 @@ proxy_session_fail_ssh(struct proxy_session *self)
 }
 
 static void
+ssh_apply_resize(struct proxy_session *self)
+{
+	if (!self || self->ssh_state != SSH_STATE_WORK ||
+	    !self->session || !self->channel)
+		return;
+
+	if (!self->resize_pending && !self->resize_busy)
+		return;
+
+	while (self->ssh_state == SSH_STATE_WORK && self->channel) {
+		int rc;
+
+		if (!self->resize_busy) {
+			if (!self->resize_pending)
+				return;
+			self->resize_pending = 0;
+			self->resize_busy = 1;
+			self->resize_busy_cols = self->pty_cols;
+			self->resize_busy_rows = self->pty_rows;
+		}
+
+		rc = libssh2_channel_request_pty_size(self->channel,
+			self->resize_busy_cols, self->resize_busy_rows);
+		if (rc == LIBSSH2_ERROR_EAGAIN) {
+			int dirs = libssh2_session_block_directions(self->session);
+			if ((dirs & LIBSSH2_SESSION_BLOCK_OUTBOUND) &&
+			    self->ssh_write_ev)
+				event_add(self->ssh_write_ev, NULL);
+			if ((dirs & LIBSSH2_SESSION_BLOCK_INBOUND) &&
+			    self->ssh_read_ev)
+				event_add(self->ssh_read_ev, NULL);
+			return;
+		}
+
+		self->resize_busy = 0;
+		if (rc == 0) {
+			DEBUG("Change pty size on %s@%s to %d x %d",
+				self->user, self->server_ip,
+				self->resize_busy_cols, self->resize_busy_rows);
+		} else {
+			DEBUG("Failed change pty size on %s@%s to %d x %d - %d",
+				self->user, self->server_ip,
+				self->resize_busy_cols, self->resize_busy_rows, rc);
+		}
+
+		if (self->pty_cols != self->resize_busy_cols ||
+		    self->pty_rows != self->resize_busy_rows) {
+			self->resize_pending = 1;
+			continue;
+		}
+		return;
+	}
+}
+
+static void
 ssh_flush_write(struct proxy_session *self)
 {
 	if (!self || self->ssh_state != SSH_STATE_WORK ||
@@ -1097,6 +1179,9 @@ ssh_write_cb(evutil_socket_t fd, short what, void *arg)
 		return;
 	}
 	ssh_flush_write(self);
+	if (self->ssh_state == SSH_STATE_WORK &&
+	    (self->resize_pending || self->resize_busy))
+		ssh_apply_resize(self);
 }
 
 static void
@@ -1130,6 +1215,12 @@ ssh_read_cb(evutil_socket_t fd, short what, void *arg)
 	if (!self->channel)
 		return;
 	if (self->websocket_state != WS_STATE_WORK || !self->evws)
+		return;
+
+	if (self->resize_pending || self->resize_busy)
+		ssh_apply_resize(self);
+
+	if (self->ssh_state != SSH_STATE_WORK)
 		return;
 
 	if (ws_output_pending(self) > WS_OUTPUT_HIGH_WATER) {

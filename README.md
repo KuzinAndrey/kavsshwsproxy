@@ -104,6 +104,10 @@ verifies the SSH server host key before public key authentication and rejects
 the session on mismatch. If the file is absent, host key verification is
 skipped for backward compatibility.
 
+Text WebSocket frames from the client are forwarded to the SSH channel as user
+input. Binary client frames are used for control messages: `RESIZE <cols> <rows>`
+resizes the remote PTY.
+
 After that you can create WebSocket to address:
 ```
 wss://[proxy_ip]:6970/proxy?uuid=51d82f41-7700-4994-ad34-fd58c7372d16&user=alex&pass=superpass
